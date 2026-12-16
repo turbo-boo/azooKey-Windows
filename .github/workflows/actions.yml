@@ -114,7 +114,8 @@ jobs:
 
   build:
     needs: validate
-    runs-on: windows-latest
+    # Swift's clang 21 cannot use the MSVC 14.52 STL on windows-latest
+    runs-on: windows-2022
 
     steps:
     - uses: actions/checkout@v4

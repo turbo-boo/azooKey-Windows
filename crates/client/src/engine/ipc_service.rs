@@ -1,15 +1,13 @@
 use anyhow::Result;
 use hyper_util::rt::TokioIo;
-use shared::proto::{
-    azookey_service_client::AzookeyServiceClient, window_service_client::WindowServiceClient,
-};
+use shared::proto::azookey_service_client::AzookeyServiceClient;
 use std::{
     cell::Cell,
     future::Future,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::{net::windows::named_pipe::NamedPipeClient, sync::mpsc, time};
+use tokio::{net::windows::named_pipe::NamedPipeClient, time};
 use tonic::transport::{Channel, Endpoint};
 use tower::service_fn;
 use windows::Win32::Foundation::ERROR_PIPE_BUSY;
@@ -27,10 +25,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// even on the CPU backend; 4 seconds leaves room for long input and a busy
 /// GPU without letting a hung server freeze the application.
 const CONVERTER_RPC_TIMEOUT: Duration = Duration::from_secs(4);
-
-/// Candidate window updates run on their own thread; the deadline only keeps
-/// a hung window server from holding back the commands queued behind it.
-const WINDOW_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The AI conversion runs on a worker thread. The server gives the HTTP API
 /// at most 60 seconds (magic_conversion.timeout_seconds is clamped to 1..=60).
@@ -147,21 +141,9 @@ fn call_timeout(limit: Duration) -> Duration {
 pub struct IPCService {
     // kkc server client
     azookey_client: AzookeyServiceClient<Channel>,
-    // candidate window updates, delivered in order by a dedicated thread
-    window_commands: mpsc::UnboundedSender<WindowCommand>,
     // current-thread runtime: block_on drives the pipe I/O on the calling
     // thread instead of waiting for a wakeup from a worker thread
     runtime: Arc<tokio::runtime::Runtime>,
-}
-
-#[derive(Debug)]
-enum WindowCommand {
-    Show,
-    Hide,
-    SetPosition(shared::proto::WindowPosition),
-    SetCandidates(Vec<String>),
-    SetSelection(i32),
-    SetInputMode(String),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -210,7 +192,7 @@ impl Candidates {
 
 /// Opens the pipe, retrying while every server instance is busy. Callers bound
 /// the retries with CONNECT_TIMEOUT (`Endpoint::connect_timeout`).
-async fn open_pipe(base: &'static str) -> std::io::Result<TokioIo<NamedPipeClient>> {
+pub(super) async fn open_pipe(base: &'static str) -> std::io::Result<TokioIo<NamedPipeClient>> {
     let path = shared::pipe::path(base)?;
     let client = loop {
         match shared::pipe::open_client(&path) {
@@ -225,7 +207,7 @@ async fn open_pipe(base: &'static str) -> std::io::Result<TokioIo<NamedPipeClien
     Ok(TokioIo::new(client))
 }
 
-fn endpoint(uri: &'static str) -> Result<Endpoint> {
+pub(super) fn endpoint(uri: &'static str) -> Result<Endpoint> {
     Ok(Endpoint::try_from(uri)?.connect_timeout(CONNECT_TIMEOUT))
 }
 
@@ -240,7 +222,7 @@ async fn with_deadline<T>(
     }
 }
 
-fn current_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+pub(super) fn current_thread_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -256,75 +238,6 @@ fn block_on_with_deadline<F: Future>(
     call: F,
 ) -> std::result::Result<F::Output, time::error::Elapsed> {
     runtime.block_on(async { time::timeout(deadline, call).await })
-}
-
-// Candidate window updates do not return data the composition depends on, so
-// the TSF thread only enqueues them. A single consumer keeps them in order.
-fn spawn_window_dispatcher() -> Result<mpsc::UnboundedSender<WindowCommand>> {
-    let (sender, mut receiver) = mpsc::unbounded_channel::<WindowCommand>();
-    let runtime = current_thread_runtime()?;
-
-    std::thread::Builder::new()
-        .name("azookey-window-ipc".to_string())
-        .spawn(move || {
-            runtime.block_on(async move {
-                let channel = match endpoint("http://[::]:50052") {
-                    Ok(endpoint) => endpoint.connect_with_connector_lazy(service_fn(|_| {
-                        open_pipe(shared::pipe::UI_PIPE)
-                    })),
-                    Err(error) => {
-                        tracing::error!("Invalid window endpoint: {error:?}");
-                        return;
-                    }
-                };
-                let mut client = WindowServiceClient::new(channel);
-
-                while let Some(command) = receiver.recv().await {
-                    let call = async {
-                        match command {
-                            WindowCommand::Show => client
-                                .show_window(shared::proto::EmptyResponse {})
-                                .await
-                                .map(drop),
-                            WindowCommand::Hide => client
-                                .hide_window(shared::proto::EmptyResponse {})
-                                .await
-                                .map(drop),
-                            WindowCommand::SetPosition(position) => client
-                                .set_window_position(shared::proto::SetPositionRequest {
-                                    position: Some(position),
-                                })
-                                .await
-                                .map(drop),
-                            WindowCommand::SetCandidates(candidates) => client
-                                .set_candidate(shared::proto::SetCandidateRequest { candidates })
-                                .await
-                                .map(drop),
-                            WindowCommand::SetSelection(index) => client
-                                .set_selection(shared::proto::SetSelectionRequest { index })
-                                .await
-                                .map(drop),
-                            WindowCommand::SetInputMode(mode) => client
-                                .set_input_mode(shared::proto::SetInputModeRequest { mode })
-                                .await
-                                .map(drop),
-                        }
-                    };
-                    let result = time::timeout(WINDOW_RPC_TIMEOUT, call)
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(tonic::Status::deadline_exceeded(
-                                "window server did not answer",
-                            ))
-                        });
-                    if let Err(error) = result {
-                        tracing::warn!("Candidate window update failed: {error:?}");
-                    }
-                }
-            });
-        })?;
-
-    Ok(sender)
 }
 
 async fn connect_converter() -> Result<AzookeyServiceClient<Channel>> {
@@ -369,7 +282,6 @@ impl IPCService {
 
         Ok(Self {
             azookey_client,
-            window_commands: spawn_window_dispatcher()?,
             runtime: Arc::new(runtime),
         })
     }
@@ -417,12 +329,6 @@ impl IPCService {
                 anyhow::bail!("server did not answer within {timeout:?}")
             }
         }
-    }
-
-    fn send_window_command(&self, command: WindowCommand) -> Result<()> {
-        self.window_commands
-            .send(command)
-            .map_err(|_| anyhow::anyhow!("candidate window dispatcher stopped"))
     }
 }
 
@@ -571,44 +477,6 @@ impl IPCService {
         let request = for_composition(shared::proto::SetContextRequest { context }, composition);
         converter_call!(self, set_context(request))?;
         Ok(())
-    }
-}
-
-// implement methods to interact with candidate window server
-impl IPCService {
-    pub fn show_window(&mut self) -> anyhow::Result<()> {
-        self.send_window_command(WindowCommand::Show)
-    }
-
-    pub fn hide_window(&mut self) -> anyhow::Result<()> {
-        self.send_window_command(WindowCommand::Hide)
-    }
-
-    pub fn set_window_position(
-        &mut self,
-        top: i32,
-        left: i32,
-        bottom: i32,
-        right: i32,
-    ) -> anyhow::Result<()> {
-        self.send_window_command(WindowCommand::SetPosition(shared::proto::WindowPosition {
-            top,
-            left,
-            bottom,
-            right,
-        }))
-    }
-
-    pub fn set_candidates(&mut self, candidates: Vec<String>) -> anyhow::Result<()> {
-        self.send_window_command(WindowCommand::SetCandidates(candidates))
-    }
-
-    pub fn set_selection(&mut self, index: i32) -> anyhow::Result<()> {
-        self.send_window_command(WindowCommand::SetSelection(index))
-    }
-
-    pub fn set_input_mode(&mut self, mode: &str) -> anyhow::Result<()> {
-        self.send_window_command(WindowCommand::SetInputMode(mode.to_string()))
     }
 }
 

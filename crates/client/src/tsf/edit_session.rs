@@ -28,7 +28,7 @@ use std::{
 use anyhow::Result;
 
 use crate::{
-    engine::{client_action::ClientAction, composition::CompositionState, state::IMEState},
+    engine::{client_action::ClientAction, composition::CompositionState, window},
     extension::StringExt as _,
     globals::GUID_DISPLAY_ATTRIBUTE,
 };
@@ -700,10 +700,6 @@ impl TextServiceFactory {
                             let view = context.GetActiveView()?;
                             let range = tip_composition.GetRange()?;
 
-                            let Some(mut ipc_service) = IMEState::get()?.ipc_service.clone() else {
-                                return Ok(());
-                            };
-
                             let mut rect = RECT::default();
                             let mut clipped = false.into();
                             view.GetTextExt(cookie, &range, &mut rect, &mut clipped)?;
@@ -713,12 +709,7 @@ impl TextServiceFactory {
                                 Err(_) => rect,
                             };
 
-                            ipc_service.set_window_position(
-                                rect.top,
-                                rect.left,
-                                rect.bottom,
-                                rect.right,
-                            )?;
+                            window::set_position(rect.top, rect.left, rect.bottom, rect.right);
 
                             Ok(())
                         }

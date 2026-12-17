@@ -27,6 +27,23 @@ pub enum ClientAction {
     SetIMEMode(InputMode),
 }
 
+impl ClientAction {
+    /// Whether the action edits or commits through the converter, which has
+    /// to be connected for it.
+    pub fn uses_converter(&self) -> bool {
+        matches!(
+            self,
+            ClientAction::AppendText(_)
+                | ClientAction::RequestConversion
+                | ClientAction::RemoveText
+                | ClientAction::ShrinkText(_)
+                | ClientAction::CommitCandidate
+                | ClientAction::CommitComposition
+                | ClientAction::AcceptPrediction
+        )
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum SetSelectionType {
     Up,

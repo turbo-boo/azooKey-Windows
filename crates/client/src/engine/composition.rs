@@ -19,6 +19,7 @@ use super::{
     state::IMEState,
     text_util::{to_half_katakana, to_katakana},
     user_action::{consume_translation, Function, Navigation},
+    window,
 };
 use shared::AppConfig;
 use windows::core::{IUnknown, Interface};
@@ -212,16 +213,12 @@ fn same_object<T: Interface>(a: &T, b: &T) -> bool {
     }
 }
 
-/// Hides the candidates after the TSF composition ended. The engine has
-/// already forgotten the composition, so a failure here must not undo that.
-/// The converter is not told: the next composition starts it over
-/// (BeginComposition), and nothing here waits for the server, which may
-/// run inside a lock of the document (focus changes, mode switches).
-fn release_ended_composition(ipc_service: &mut IPCService) {
-    let results = [ipc_service.hide_window(), ipc_service.set_candidates(vec![])];
-    for error in results.into_iter().filter_map(Result::err) {
-        tracing::warn!("Cleanup after the composition ended failed: {error:?}");
-    }
+/// The converter connection of actions that use it (see
+/// [`ClientAction::uses_converter`]).
+fn converter(ipc_service: &mut Option<IPCService>) -> Result<&mut IPCService> {
+    ipc_service
+        .as_mut()
+        .context("the converter is not connected for this action")
 }
 
 /// Records which composition of the converter `candidates` came from and
@@ -931,10 +928,8 @@ impl TextServiceFactory {
         self.forget_composition()
     }
 
-    /// Forgets the TSF composition and resets the engine. The candidate
-    /// window and the converter are cleaned up through the existing
-    /// connection only: connecting here could stall the application, and
-    /// without a connection there is nothing to clean up.
+    /// Forgets the TSF composition and resets the engine. The converter is
+    /// not told: the next composition starts it over (BeginComposition).
     fn forget_composition(&self) -> Result<()> {
         {
             let text_service = self.borrow()?;
@@ -942,13 +937,7 @@ impl TextServiceFactory {
             composition.tip_composition = None;
             composition.reset();
         }
-
-        let ipc_service = IMEState::get()
-            .ok()
-            .and_then(|state| state.ipc_service.clone());
-        if let Some(mut ipc_service) = ipc_service {
-            release_ended_composition(&mut ipc_service);
-        }
+        window::hide();
         Ok(())
     }
 
@@ -1054,18 +1043,25 @@ impl TextServiceFactory {
         let mut should_learn_candidate = composition.should_learn_candidate;
         let mut selection_index = composition.selection_index;
         let mut magic_request = pending_magic_request(&composition.magic_request, actions);
-        let mut ipc_service = match IMEState::ipc_service() {
-            Ok(ipc_service) => ipc_service,
-            Err(error) => {
-                // The composition cannot go on without the converter (e.g. it
-                // is paused after a missed deadline): end it the way these
-                // actions would, rather than keep one nobody can edit.
-                if composition.state != CompositionState::None {
-                    let remove = actions.contains(&ClientAction::CancelComposition);
-                    self.end_composition_without_converter(remove)?;
+        // Only edits and commits need the converter. Ending a composition or
+        // switching the mode, often outside key handling and inside a lock of
+        // the document, neither connects to nor waits for the server.
+        let mut ipc_service = if actions.iter().any(ClientAction::uses_converter) {
+            match IMEState::ipc_service() {
+                Ok(ipc_service) => Some(ipc_service),
+                Err(error) => {
+                    // The composition cannot go on without the converter (e.g.
+                    // it is paused after a missed deadline): end it the way
+                    // these actions would, rather than keep one nobody can edit.
+                    if composition.state != CompositionState::None {
+                        let remove = actions.contains(&ClientAction::CancelComposition);
+                        self.end_composition_without_converter(remove)?;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
             }
+        } else {
+            None
         };
         let mut transition = transition;
 
@@ -1090,7 +1086,7 @@ impl TextServiceFactory {
                         raw_hiragana.clear();
                         candidates = Candidates::default();
                         should_learn_candidate = false;
-                        release_ended_composition(&mut ipc_service);
+                        window::hide();
                     }
                     ClientAction::CancelComposition => {
                         // Remove the marked text before ending the TSF composition so
@@ -1108,8 +1104,7 @@ impl TextServiceFactory {
                         candidates = Candidates::default();
                         should_learn_candidate = false;
                         transition = CompositionState::None;
-
-                        release_ended_composition(&mut ipc_service);
+                        window::hide();
                     }
                     ClientAction::AppendText(text) => {
                         let text = match mode {
@@ -1118,7 +1113,7 @@ impl TextServiceFactory {
                         };
 
                         candidates = append_to_converter(
-                            &mut ipc_service,
+                            converter(&mut ipc_service)?,
                             &mut composition_id,
                             &mut raw_input,
                             || self.preceding_text(&format!("{preview}{suffix}")),
@@ -1135,8 +1130,7 @@ impl TextServiceFactory {
                             raw_hiragana = hiragana;
                             should_learn_candidate = false;
                             self.set_text(&preview, "")?;
-                            ipc_service.hide_window()?;
-                            ipc_service.set_candidates(vec![])?;
+                            window::hide();
                             continue;
                         };
 
@@ -1149,17 +1143,14 @@ impl TextServiceFactory {
 
                         self.set_text(&text, &sub_text)?;
                         if candidates.is_converted {
-                            ipc_service.set_candidates(candidates.texts.clone())?;
-                            ipc_service.set_selection(selection_index as i32)?;
-                            ipc_service.show_window()?;
+                            window::show_candidates(candidates.texts.clone(), selection_index);
                         } else {
-                            ipc_service.hide_window()?;
-                            ipc_service.set_candidates(vec![])?;
+                            window::hide();
                         }
                     }
                     ClientAction::RequestConversion => {
                         let converted = edit_converter(
-                            &mut ipc_service,
+                            converter(&mut ipc_service)?,
                             &mut composition_id,
                             &mut raw_input,
                             || self.preceding_text(&format!("{preview}{suffix}")),
@@ -1172,8 +1163,7 @@ impl TextServiceFactory {
                         candidates = converted;
                         selection_index = 0;
                         let Some((text, sub_text, count)) = candidate_parts(&candidates, 0) else {
-                            ipc_service.hide_window()?;
-                            ipc_service.set_candidates(vec![])?;
+                            window::hide();
                             continue;
                         };
                         corresponding_count = count;
@@ -1188,16 +1178,14 @@ impl TextServiceFactory {
                             .is_some_and(|id| *id >= 0);
 
                         self.set_text(&text, &sub_text)?;
-                        ipc_service.set_candidates(candidates.texts.clone())?;
-                        ipc_service.set_selection(0)?;
-                        ipc_service.show_window()?;
+                        window::show_candidates(candidates.texts.clone(), 0);
                         transition = CompositionState::Previewing;
                     }
                     ClientAction::CommitCandidate => {
                         if should_learn_candidate {
                             if let Some(shown) = shown_candidate(&candidates, selection_index) {
                                 commit_to_converter(
-                                    &mut ipc_service,
+                                    converter(&mut ipc_service)?,
                                     &mut composition_id,
                                     &raw_input,
                                     || self.preceding_text(&format!("{preview}{suffix}")),
@@ -1212,7 +1200,7 @@ impl TextServiceFactory {
                             .then(|| shown_candidate(&candidates, selection_index))
                             .flatten();
                         let finished = finish_converter(
-                            &mut ipc_service,
+                            converter(&mut ipc_service)?,
                             &mut composition_id,
                             &raw_input,
                             || self.preceding_text(&format!("{preview}{suffix}")),
@@ -1237,8 +1225,7 @@ impl TextServiceFactory {
                         if predictions.texts.is_empty() {
                             candidates = Candidates::default();
                             transition = CompositionState::None;
-                            ipc_service.hide_window()?;
-                            ipc_service.set_candidates(vec![])?;
+                            window::hide();
                         } else {
                             candidates = Candidates {
                                 texts: predictions.texts.clone(),
@@ -1249,21 +1236,19 @@ impl TextServiceFactory {
                                 is_converted: true,
                                 ..Candidates::default()
                             };
-                            ipc_service.set_candidates(candidates.texts.clone())?;
-                            ipc_service.set_selection(0)?;
-                            ipc_service.show_window()?;
+                            window::show_candidates(candidates.texts.clone(), 0);
                             transition = CompositionState::Selecting;
                         }
                     }
                     ClientAction::AcceptPrediction => {
                         let Some(text) = candidates.texts.get(selection_index as usize).cloned() else {
                             transition = CompositionState::None;
-                            ipc_service.hide_window()?;
+                            window::hide();
                             continue;
                         };
                         let Some(prediction_id) = candidates.candidate_ids.get(selection_index as usize).copied() else {
                             transition = CompositionState::None;
-                            ipc_service.hide_window()?;
+                            window::hide();
                             continue;
                         };
 
@@ -1272,14 +1257,15 @@ impl TextServiceFactory {
                         self.update_pos()?;
                         self.end_composition()?;
 
-                        let predictions = match ipc_service.commit_prediction(prediction_id) {
+                        let committed =
+                            converter(&mut ipc_service)?.commit_prediction(prediction_id);
+                        let predictions = match committed {
                             Ok(predictions) => predictions,
                             Err(error) => {
                                 tracing::warn!("Failed to update post-composition predictions: {error:?}");
                                 candidates = Candidates::default();
                                 selection_index = 0;
-                                ipc_service.hide_window()?;
-                                ipc_service.set_candidates(vec![])?;
+                                window::hide();
                                 transition = CompositionState::None;
                                 continue;
                             }
@@ -1287,8 +1273,7 @@ impl TextServiceFactory {
                         if predictions.texts.is_empty() {
                             candidates = Candidates::default();
                             selection_index = 0;
-                            ipc_service.hide_window()?;
-                            ipc_service.set_candidates(vec![])?;
+                            window::hide();
                             transition = CompositionState::None;
                         } else {
                             candidates = Candidates {
@@ -1301,9 +1286,7 @@ impl TextServiceFactory {
                                 ..Candidates::default()
                             };
                             selection_index = 0;
-                            ipc_service.set_candidates(candidates.texts.clone())?;
-                            ipc_service.set_selection(0)?;
-                            ipc_service.show_window()?;
+                            window::show_candidates(candidates.texts.clone(), 0);
                             transition = CompositionState::Selecting;
                         }
                         preview.clear();
@@ -1325,8 +1308,7 @@ impl TextServiceFactory {
                         raw_hiragana.clear();
                         corresponding_count = 0;
                         should_learn_candidate = false;
-                        ipc_service.hide_window()?;
-                        ipc_service.set_candidates(vec![])?;
+                        window::hide();
                     }
                     ClientAction::MagicConvert => {
                         // The HTTP API can take up to a minute: request it in the
@@ -1373,16 +1355,14 @@ impl TextServiceFactory {
                         suffix.clear();
                         should_learn_candidate = false;
                         self.set_text(&preview, "")?;
-                        ipc_service.set_candidates(candidates.texts.clone())?;
-                        ipc_service.set_selection(0)?;
-                        ipc_service.show_window()?;
+                        window::show_candidates(candidates.texts.clone(), 0);
                     }
                     ClientAction::RemoveText => {
                         // The converter may rewrite romaji it keeps into kana
                         // ("sha" -> "し"): only its input says what remains, and
                         // edit_converter takes raw_input from it.
                         candidates = edit_converter(
-                            &mut ipc_service,
+                            converter(&mut ipc_service)?,
                             &mut composition_id,
                             &mut raw_input,
                             || self.preceding_text(&format!("{preview}{suffix}")),
@@ -1407,8 +1387,7 @@ impl TextServiceFactory {
                             candidates = Candidates::default();
                             should_learn_candidate = false;
                             transition = CompositionState::None;
-
-                            release_ended_composition(&mut ipc_service);
+                            window::hide();
                             continue;
                         }
 
@@ -1424,12 +1403,9 @@ impl TextServiceFactory {
 
                         self.set_text(&preview, &suffix)?;
                         if view.show_candidates {
-                            ipc_service.set_candidates(candidates.texts.clone())?;
-                            ipc_service.set_selection(selection_index)?;
-                            ipc_service.show_window()?;
+                            window::show_candidates(candidates.texts.clone(), selection_index);
                         } else {
-                            ipc_service.hide_window()?;
-                            ipc_service.set_candidates(vec![])?;
+                            window::hide();
                         }
                     }
                     ClientAction::SetIMEMode(mode) => {
@@ -1462,7 +1438,7 @@ impl TextServiceFactory {
                             InputMode::Kana => "あ",
                         };
 
-                        ipc_service.set_input_mode(mode)?;
+                        window::show_input_mode(mode);
 
                         selection_index = 0;
                         corresponding_count = 0;
@@ -1488,20 +1464,20 @@ impl TextServiceFactory {
                         else {
                             selection_index = 0;
                             should_learn_candidate = false;
-                            ipc_service.hide_window()?;
-                            ipc_service.set_candidates(vec![])?;
+                            window::hide();
                             continue;
                         };
                         selection_index = next_index;
 
-                        ipc_service.set_selection(selection_index)?;
+                        // the whole list: the window may have been hidden or
+                        // shown by another application since
+                        window::show_candidates(texts, selection_index);
                         if composition.state != CompositionState::Selecting {
                             let Some((text, sub_text, count)) =
                                 candidate_parts(&candidates, selection_index)
                             else {
                                 should_learn_candidate = false;
-                                ipc_service.hide_window()?;
-                                ipc_service.set_candidates(vec![])?;
+                                window::hide();
                                 continue;
                             };
                             let hiragana = candidates.hiragana.clone();
@@ -1518,7 +1494,7 @@ impl TextServiceFactory {
                     }
                     ClientAction::ShrinkText(text) => {
                         let shrunk = edit_converter(
-                            &mut ipc_service,
+                            converter(&mut ipc_service)?,
                             &mut composition_id,
                             &mut raw_input,
                             || self.preceding_text(&format!("{preview}{suffix}")),
@@ -1532,7 +1508,7 @@ impl TextServiceFactory {
                             shrunk
                         } else {
                             append_to_converter(
-                                &mut ipc_service,
+                                converter(&mut ipc_service)?,
                                 &mut composition_id,
                                 &mut raw_input,
                                 || self.preceding_text(&format!("{preview}{suffix}")),
@@ -1549,12 +1525,12 @@ impl TextServiceFactory {
                             let remaining = hiragana.clone();
                             self.shift_start(&preview, &remaining)?;
                             preview = remaining;
-                            self.send_context(&mut ipc_service, &mut composition_id, &preview);
+                            let ipc = converter(&mut ipc_service)?;
+                            self.send_context(ipc, &mut composition_id, &preview);
                             suffix.clear();
                             raw_hiragana = hiragana;
                             should_learn_candidate = false;
-                            ipc_service.hide_window()?;
-                            ipc_service.set_candidates(vec![])?;
+                            window::hide();
                             transition = CompositionState::Composing;
                             continue;
                         };
@@ -1562,19 +1538,17 @@ impl TextServiceFactory {
 
                         corresponding_count = count;
                         preview = text.clone();
-                        self.send_context(&mut ipc_service, &mut composition_id, &preview);
+                        let ipc = converter(&mut ipc_service)?;
+                        self.send_context(ipc, &mut composition_id, &preview);
                         suffix = sub_text.clone();
                         raw_hiragana = hiragana.clone();
                         should_learn_candidate =
                             candidate_is_learnable(&candidates, selection_index as usize);
 
                         if candidates.is_converted {
-                            ipc_service.set_candidates(candidates.texts.clone())?;
-                            ipc_service.set_selection(selection_index as i32)?;
-                            ipc_service.show_window()?;
+                            window::show_candidates(candidates.texts.clone(), selection_index);
                         } else {
-                            ipc_service.hide_window()?;
-                            ipc_service.set_candidates(vec![])?;
+                            window::hide();
                         }
                         self.update_pos()?;
 
@@ -1616,9 +1590,7 @@ impl TextServiceFactory {
             composition.composition_id = None;
             if composition.lost_tip_composition() {
                 composition.reset();
-                drop(composition);
-                drop(text_service);
-                release_ended_composition(&mut ipc_service);
+                window::hide();
             }
             return Err(error);
         }
@@ -1640,9 +1612,7 @@ impl TextServiceFactory {
         // without one.
         if composition.lost_tip_composition() {
             composition.reset();
-            drop(composition);
-            drop(text_service);
-            release_ended_composition(&mut ipc_service);
+            window::hide();
         }
 
         Ok(())

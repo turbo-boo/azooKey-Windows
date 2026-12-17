@@ -366,26 +366,45 @@ impl AppConfig {
         })
     }
 
+    /// The settings file's modification time and size, which change with
+    /// every save; None when the file cannot be examined.
+    pub fn file_stamp() -> Option<(std::time::SystemTime, u64)> {
+        std::fs::metadata(get_config_root().join(SETTINGS_FILENAME))
+            .and_then(|metadata| Ok((metadata.modified()?, metadata.len())))
+            .ok()
+    }
+
     /// Like [`AppConfig::read`], for callers on a hot path (every key press,
     /// every candidate window update): the file is parsed again only when its
     /// modification time or size changed since the last call in this process.
+    /// A failed read (e.g. the file is briefly locked) is not remembered: the
+    /// last settings read are used and the file is read again next time.
     pub fn read_cached() -> std::sync::Arc<Self> {
         use std::sync::{Arc, Mutex};
         type Stamp = Option<(std::time::SystemTime, u64)>;
         static CACHE: Mutex<Option<(Stamp, Arc<AppConfig>)>> = Mutex::new(None);
 
-        let stamp: Stamp = std::fs::metadata(get_config_root().join(SETTINGS_FILENAME))
-            .and_then(|metadata| Ok((metadata.modified()?, metadata.len())))
-            .ok();
+        let stamp = Self::file_stamp();
         let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((cached_stamp, config)) = cache.as_ref() {
             if stamp.is_some() && *cached_stamp == stamp {
                 return config.clone();
             }
         }
-        let config = Arc::new(Self::read());
-        *cache = Some((stamp, config.clone()));
-        config
+        match Self::load() {
+            Ok(config) => {
+                let config = Arc::new(config);
+                *cache = Some((stamp, config.clone()));
+                config
+            }
+            Err(error) => {
+                eprintln!("Failed to read settings: {error}");
+                match cache.as_ref() {
+                    Some((_, config)) => config.clone(),
+                    None => Arc::new(Self::default()),
+                }
+            }
+        }
     }
 
     pub fn new() -> Self {

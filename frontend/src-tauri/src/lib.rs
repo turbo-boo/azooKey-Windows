@@ -8,6 +8,7 @@ use shared::{
     parse_user_dictionary, validate_tuner_directory, AppConfig, UserDictionaryEntry,
 };
 use std::{
+    collections::HashSet,
     fs::File,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
@@ -170,13 +171,19 @@ async fn add_dictionary_entries(
     entries: Vec<UserDictionaryEntry>,
 ) -> Result<DictionaryChange, String> {
     modify_settings(app, move |config| {
-        let current = normalize_dictionary_entries(std::mem::take(&mut config.dictionary.entries));
-        let before = current.len();
-        config.dictionary.entries =
-            normalize_dictionary_entries(current.into_iter().chain(entries));
+        // Only the new entries are checked: the dictionary may hold entries
+        // that older versions accepted, which must not vanish on their own.
+        let existing = &mut config.dictionary.entries;
+        let known: HashSet<UserDictionaryEntry> = existing.iter().cloned().collect();
+        let added: Vec<_> = normalize_dictionary_entries(entries)
+            .into_iter()
+            .filter(|entry| !known.contains(entry))
+            .collect();
+        let count = added.len();
+        existing.extend(added);
         Ok(DictionaryChange {
-            entries: config.dictionary.entries.clone(),
-            added: config.dictionary.entries.len() - before,
+            entries: existing.clone(),
+            added: count,
         })
     })
     .await

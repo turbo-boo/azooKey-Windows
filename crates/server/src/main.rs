@@ -284,14 +284,45 @@ fn caller<T>(request: &Request<T>) -> Result<&PipeConnectInfo, Status> {
 /// neither read nor continue another application's input. The previous
 /// owner sees the new composition_id in its next response and replays its
 /// input.
+///
+/// A request naming the composition it applies to (COMPOSITION_ID_METADATA)
+/// is refused instead when the converter no longer holds that composition
+/// for the caller, so it neither edits nor commits the one that replaced it.
 fn claim_composition<T>(request: &Request<T>) -> Result<(), Status> {
     let connection = caller(request)?.connection();
+    if let Some(expected) = expected_composition(request)? {
+        if COMPOSITION_OWNER.load(Ordering::Relaxed) != connection
+            || COMPOSITION_ID.load(Ordering::Relaxed) != expected
+        {
+            return Err(Status::aborted("the composition changed"));
+        }
+        return Ok(());
+    }
+    take_composition(connection);
+    Ok(())
+}
+
+fn take_composition(connection: u64) {
     if COMPOSITION_OWNER.swap(connection, Ordering::Relaxed) != connection {
         clear_text();
         clear_post_composition_predictions();
         unsafe { SetContext(c"".as_ptr()) };
     }
-    Ok(())
+}
+
+fn expected_composition<T>(request: &Request<T>) -> Result<Option<u64>, Status> {
+    let Some(value) = request
+        .metadata()
+        .get(shared::proto::COMPOSITION_ID_METADATA)
+    else {
+        return Ok(None);
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map(Some)
+        .ok_or_else(|| Status::invalid_argument("malformed composition id"))
 }
 
 /// Settings and learning data belong to the user, not to sandboxed
@@ -532,7 +563,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<ClearTextRequest>,
     ) -> Result<Response<ClearTextResponse>, Status> {
-        claim_composition(&request)?;
+        take_composition(caller(&request)?.connection());
         clear_text();
         reload_learning_if_changed();
         reload_settings_if_changed();

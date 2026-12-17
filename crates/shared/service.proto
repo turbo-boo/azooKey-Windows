@@ -135,10 +135,15 @@ message PingResponse {}
 // SetContext, CommitCandidate and the post-composition prediction RPCs act
 // on the composition of the calling connection: when another connection
 // made the last of these calls, the converter starts over first (new
-// composition_id, no predictions, no context). Ping only answers, so a
-// client can check that the server responds without touching anyone's
-// composition. UpdateConfig and ResetLearning fail with PERMISSION_DENIED
-// for callers below medium integrity (sandboxed processes).
+// composition_id, no predictions, no context). A request to one of them,
+// other than ClearText, that carries the COMPOSITION_ID_METADATA key (the
+// composition_id in decimal) instead fails with ABORTED and changes nothing
+// unless the caller holds the converter and that is its composition_id: a
+// client that edits a known composition learns that it was lost instead of
+// editing or committing the new one. Ping only answers, so a client can
+// check that the server responds without touching anyone's composition.
+// UpdateConfig and ResetLearning fail with PERMISSION_DENIED for callers
+// below medium integrity (sandboxed processes).
 service AzookeyService {
   rpc AppendText (AppendTextRequest) returns (AppendTextResponse);
   rpc RemoveText (RemoveTextRequest) returns (RemoveTextResponse);

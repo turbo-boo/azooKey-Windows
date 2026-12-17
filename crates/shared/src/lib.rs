@@ -10,6 +10,10 @@ pub mod proto {
     include!(concat!(env!("OUT_DIR"), "/window.rs"));
     pub const FILE_DESCRIPTOR_SET: &[u8] =
         tonic::include_file_descriptor_set!("azookey_service_descriptor");
+
+    /// Request metadata naming the composition_id an edit applies to; see
+    /// AzookeyService in service.proto.
+    pub const COMPOSITION_ID_METADATA: &str = "azookey-composition-id";
 }
 
 /// Exempts `process` from EcoQoS execution-speed throttling. The converter

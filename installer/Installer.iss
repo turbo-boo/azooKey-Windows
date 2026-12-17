@@ -230,6 +230,16 @@ end;
 const
   TASK_CREATE_OR_UPDATE = 6;
   TASK_LOGON_GROUP = 4;
+  TASK_RUN_USE_SESSION_ID = 4;
+
+var
+  // The sessions whose launcher StopAzookeyProcesses stopped.
+  LauncherSessions: TArrayOfInteger;
+
+function GetCurrentProcessId: Cardinal;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+function ProcessIdToSessionId(ProcessId: Cardinal; var SessionId: Cardinal): Boolean;
+  external 'ProcessIdToSessionId@kernel32.dll stdcall';
 
 function InitializeSetup: Boolean;
 begin
@@ -305,6 +315,8 @@ var
   Service: Variant;
   Folder: Variant;
   Task: Variant;
+  SessionId: Cardinal;
+  CurrentSession: Integer;
 begin
   ExtractTemporaryFile('Azookey Startup.xml');
   TaskXmlPath := ExpandConstant('{tmp}\Azookey Startup.xml');
@@ -329,6 +341,20 @@ begin
   Task := Folder.RegisterTask('Azookey Startup', TaskXml,
     TASK_CREATE_OR_UPDATE, Unassigned, Unassigned, TASK_LOGON_GROUP);
   Task.Run(Unassigned);
+  // The launchers of the user's other sessions were stopped as well; Run
+  // only starts the task in this one.
+  if ProcessIdToSessionId(GetCurrentProcessId, SessionId) then
+    CurrentSession := SessionId
+  else
+    CurrentSession := -1;
+  for I := 0 to GetArrayLength(LauncherSessions) - 1 do
+    if LauncherSessions[I] <> CurrentSession then
+      try
+        Task.RunEx(Unassigned, TASK_RUN_USE_SESSION_ID, LauncherSessions[I], '');
+      except
+        // (a line of [Code] must not begin with "[", which starts a section)
+        Log(Format('Failed to start Azookey in session %d: %s', [LauncherSessions[I], GetExceptionMessage]));
+      end;
 end;
 
 // Uninstalls the settings app, which the NSIS installer put into {app}. Never
@@ -361,12 +387,18 @@ end;
 // so their files can be replaced or deleted. Matches on the executable path
 // because the image names (ui.exe, launcher.exe) are generic. The launcher
 // restarts the server and the UI whenever they exit, so it is stopped (and
-// waited for) first.
+// waited for) first. The sessions of the stopped launchers are added to
+// LauncherSessions, so the new version can be started in each of them.
 procedure StopAzookeyProcesses(Dir: String);
 var
   PsDir: String;
   Script: String;
   ResultCode: Integer;
+  Output: TExecOutput;
+  Session: Integer;
+  I: Integer;
+  J: Integer;
+  Known: Boolean;
 begin
   Exec(ExpandConstant('{sys}\schtasks.exe'), '/End /TN "Azookey Startup"', '',
     SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -377,13 +409,35 @@ begin
     '$stop = { param($names) ' +
     '$p = @(Get-Process -Name $names -ErrorAction SilentlyContinue | ' +
     'Where-Object { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) }); ' +
+    '$s = @($p | ForEach-Object { $_.SessionId }); ' +
     '$p | Stop-Process -Force; ' +
-    '$p | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue }; ' +
-    '& $stop launcher; ' +
-    '& $stop azookey-server,ui';
-  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '$p | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue; ' +
+    '$s }; ' +
+    '$sessions = & $stop launcher; ' +
+    '& $stop azookey-server,ui | Out-Null; ' +
+    '$sessions | Sort-Object -Unique';
+  if not ExecAndCaptureOutput(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"', '',
-    SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    SW_HIDE, ewWaitUntilTerminated, ResultCode, Output) then
+  begin
+    Log(Format('Failed to stop Azookey in %s: %s', [Dir, SysErrorMessage(ResultCode)]));
+    Exit;
+  end;
+  for I := 0 to GetArrayLength(Output.StdOut) - 1 do
+  begin
+    Session := StrToIntDef(Trim(Output.StdOut[I]), -1);
+    if Session < 0 then
+      Continue;
+    Known := False;
+    for J := 0 to GetArrayLength(LauncherSessions) - 1 do
+      if LauncherSessions[J] = Session then
+        Known := True;
+    if not Known then
+    begin
+      SetArrayLength(LauncherSessions, GetArrayLength(LauncherSessions) + 1);
+      LauncherSessions[GetArrayLength(LauncherSessions) - 1] := Session;
+    end;
+  end;
 end;
 
 const

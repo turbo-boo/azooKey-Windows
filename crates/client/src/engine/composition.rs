@@ -13,8 +13,8 @@ use super::{
     full_width::{to_fullwidth, to_fullwidth_latin, to_halfwidth},
     input_mode::InputMode,
     ipc_service::{
-        converter_budget, is_composition_lost, magic_convert_in_background, Candidates,
-        IPCService, PredictionCandidates,
+        cancel_magic_conversion, converter_budget, is_composition_lost,
+        magic_convert_in_background, Candidates, IPCService, PredictionCandidates,
     },
     state::IMEState,
     text_util::{to_half_katakana, to_katakana},
@@ -499,6 +499,31 @@ pub(crate) fn ctrl_space_shortcut_enabled(wparam: WPARAM) -> bool {
 }
 
 impl TextServiceFactory {
+    /// The thread lost the UI focus: what it started (an AI conversion, the
+    /// candidate window) must not show up over the application in front.
+    pub fn on_thread_focus_lost(&self) -> Result<()> {
+        let withdrawn = self.borrow()?.borrow_mut_composition()?.magic_request.take();
+        if withdrawn.is_some() {
+            cancel_magic_conversion();
+        }
+        window::hide();
+        Ok(())
+    }
+
+    /// The thread got the UI focus back: its candidates are shown again.
+    pub fn on_thread_focus_gained(&self) -> Result<()> {
+        let text_service = self.borrow()?;
+        let composition = text_service.borrow_composition()?;
+        let candidates = &composition.candidates;
+        if composition.state != CompositionState::None
+            && candidates.is_converted
+            && !candidates.texts.is_empty()
+        {
+            window::show_candidates(candidates.texts.clone(), composition.selection_index);
+        }
+        Ok(())
+    }
+
     #[tracing::instrument]
     pub fn has_active_composition(&self) -> Result<bool> {
         let text_service = self.borrow()?;
@@ -959,6 +984,11 @@ impl TextServiceFactory {
     /// message loop nested in our own work), the results stay queued and
     /// the window tries again shortly: no other message would come for them.
     pub fn deliver_magic_results(&self) -> Delivery {
+        // a message loop nested in a key or edit of our own: the
+        // composition is in the middle of a change
+        if self.in_own_activity() {
+            return Delivery::Busy;
+        }
         let results = match self.borrow_mut() {
             Ok(text_service) => match text_service.message_window.as_ref() {
                 Some(window) => window.take_results(),
@@ -1053,6 +1083,12 @@ impl TextServiceFactory {
         let mut should_learn_candidate = composition.should_learn_candidate;
         let mut selection_index = composition.selection_index;
         let mut magic_request = pending_magic_request(&composition.magic_request, actions);
+        if magic_request.is_none() && composition.magic_request.is_some() {
+            // Withdrawn before any call that may run a nested message loop,
+            // which could still deliver the old result.
+            self.borrow()?.borrow_mut_composition()?.magic_request = None;
+            cancel_magic_conversion();
+        }
         // Only edits and commits need the converter. Ending a composition or
         // switching the mode, often outside key handling and inside a lock of
         // the document, neither connects to nor waits for the server.

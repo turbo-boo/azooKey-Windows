@@ -4,10 +4,10 @@ use shared::proto::azookey_service_client::AzookeyServiceClient;
 use std::{
     cell::Cell,
     future::Future,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
-use tokio::{net::windows::named_pipe::NamedPipeClient, time};
+use tokio::{net::windows::named_pipe::NamedPipeClient, sync::Notify, time};
 use tonic::transport::{Channel, Endpoint};
 use tower::service_fn;
 use windows::Win32::Foundation::ERROR_PIPE_BUSY;
@@ -247,30 +247,89 @@ async fn connect_converter() -> Result<AzookeyServiceClient<Channel>> {
     Ok(AzookeyServiceClient::new(channel))
 }
 
+struct MagicJob {
+    text: String,
+    done: Box<dyn FnOnce(Result<Vec<String>>) + Send>,
+}
+
+/// The AI conversion waiting for the worker; see [`magic_convert_in_background`].
+struct MagicQueue {
+    next: Mutex<Option<MagicJob>>,
+    wake: Notify,
+}
+
+static MAGIC: LazyLock<MagicQueue> = LazyLock::new(|| MagicQueue {
+    next: Mutex::new(None),
+    wake: Notify::new(),
+});
+
 /// Requests an AI conversion of `text` on a worker thread with its own
 /// connection, so the TSF thread does not wait for the HTTP API (up to a
-/// minute). `done` runs on the worker thread with the result.
+/// minute). `done` runs on the worker thread with the result. One request
+/// runs at a time: a newer one replaces one still waiting and cancels one
+/// that runs, and `done` of those is never called.
 pub fn magic_convert_in_background(
     text: String,
     done: impl FnOnce(Result<Vec<String>>) + Send + 'static,
 ) -> Result<()> {
-    std::thread::Builder::new()
-        .name("azookey-magic-convert".to_string())
-        .spawn(move || {
-            let result = current_thread_runtime()
-                .map_err(anyhow::Error::from)
-                .and_then(|runtime| {
-                    runtime.block_on(async {
-                        let mut client = connect_converter().await?;
-                        let request = shared::proto::MagicConvertRequest { text };
-                        let response =
-                            with_deadline(MAGIC_RPC_TIMEOUT, client.magic_convert(request)).await?;
-                        Ok(response.candidates)
-                    })
-                });
-            done(result);
-        })?;
+    static WORKER: OnceLock<Result<(), String>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let runtime = current_thread_runtime().map_err(|error| error.to_string())?;
+            std::thread::Builder::new()
+                .name("azookey-magic-convert".to_string())
+                .spawn(move || runtime.block_on(run_magic_conversions(&MAGIC)))
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)?;
+    let job = MagicJob {
+        text,
+        done: Box::new(done),
+    };
+    *MAGIC.next.lock().unwrap_or_else(PoisonError::into_inner) = Some(job);
+    MAGIC.wake.notify_one();
     Ok(())
+}
+
+/// Withdraws the AI conversion requested last: it is cancelled if it runs,
+/// and its result is not delivered.
+pub fn cancel_magic_conversion() {
+    let withdrawn = MAGIC.next.lock().unwrap_or_else(PoisonError::into_inner).take();
+    drop(withdrawn);
+    MAGIC.wake.notify_one();
+}
+
+async fn run_magic_conversions(queue: &'static MagicQueue) {
+    let mut client: Option<AzookeyServiceClient<Channel>> = None;
+    loop {
+        queue.wake.notified().await;
+        let job = queue.next.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(MagicJob { text, done }) = job else {
+            continue;
+        };
+        let call = async {
+            let mut connected = match client.take() {
+                Some(connected) => connected,
+                None => connect_converter().await?,
+            };
+            let request = shared::proto::MagicConvertRequest { text };
+            let response =
+                with_deadline(MAGIC_RPC_TIMEOUT, connected.magic_convert(request)).await;
+            // a failed connection is opened again for the next request
+            if response.is_ok() {
+                client = Some(connected);
+            }
+            Ok::<_, anyhow::Error>(response?.candidates)
+        };
+        tokio::select! {
+            result = call => done(result),
+            // a newer request, or the request was withdrawn: dropping the
+            // call cancels it on the server as well
+            () = queue.wake.notified() => queue.wake.notify_one(),
+        }
+    }
 }
 
 impl IPCService {

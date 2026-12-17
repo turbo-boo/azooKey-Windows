@@ -105,12 +105,15 @@ impl ITfThreadFocusSink_Impl for TextServiceFactory_Impl {
         if let Ok(mode) = IMEState::get().map(|state| state.input_mode.clone()) {
             self.update_open_close(&mode);
         }
+        if let Err(error) = self.on_thread_focus_gained() {
+            tracing::warn!("Cannot show the candidates again: {error:?}");
+        }
         self.update_lang_bar()?;
         Ok(())
     }
 
     #[macros::anyhow]
     fn OnKillThreadFocus(&self) -> Result<()> {
-        Ok(())
+        self.on_thread_focus_lost()
     }
 }

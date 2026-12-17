@@ -11,7 +11,9 @@ pub enum ClientAction {
     RemoveText,
     ShrinkText(String),
     CommitCandidate,
-    LoadPredictions,
+    // commit all of the composition as shown, then show the predictions
+    // that may follow it
+    CommitComposition,
     AcceptPrediction,
     DismissPredictions,
     MagicConvert,

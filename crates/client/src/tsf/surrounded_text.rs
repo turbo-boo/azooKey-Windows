@@ -13,8 +13,6 @@ use windows::{
     },
 };
 
-use crate::engine::state::IMEState;
-
 use super::{edit_session::sync_read_session, factory::TextServiceFactory};
 
 impl TextServiceFactory {
@@ -105,8 +103,10 @@ impl TextServiceFactory {
         }
     }
 
-    pub fn update_context(&self, preview: &str) -> Result<()> {
-        let result: Result<()> = (|| unsafe {
+    /// The text before the composition, which shows `shown` before the caret:
+    /// the converter's context. Empty when the document cannot be read.
+    pub fn preceding_text(&self, shown: &str) -> String {
+        let result: Result<String> = (|| unsafe {
             let (tid, context) = {
                 let text_service = self.borrow()?;
                 (text_service.tid, text_service.context::<ITfContext>()?)
@@ -114,12 +114,12 @@ impl TextServiceFactory {
             let parent_context = self.to_parent_context_if_exists(Some(context))?;
 
             // reading only: a read/write request fails in read-only documents
-            let preceding_text = sync_read_session::<String>(
+            sync_read_session::<String>(
                 tid,
                 parent_context.clone(),
                 Rc::new({
                     // TSF positions count UTF-16 code units
-                    let preview_count = preview.encode_utf16().count() as i32;
+                    let preview_count = shown.encode_utf16().count() as i32;
 
                     move |cookie| {
                         // 2. Get the selection from the parent context.
@@ -178,21 +178,12 @@ impl TextServiceFactory {
                         Ok(String::from_utf16_lossy(&pchtext[..pcch as usize]))
                     }
                 }),
-            )?;
-
-            let Some(mut ipc_service) = IMEState::get()?.ipc_service.clone() else {
-                return Ok(());
-            };
-
-            ipc_service.set_context(preceding_text)?;
-
-            Ok(())
+            )
         })();
 
-        if let Err(error) = result {
-            tracing::warn!("Failed to update surrounded text context: {error:?}");
-        }
-
-        Ok(())
+        result.unwrap_or_else(|error| {
+            tracing::warn!("Cannot read the text before the composition: {error:?}");
+            String::new()
+        })
     }
 }

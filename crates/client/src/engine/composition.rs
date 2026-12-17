@@ -12,7 +12,10 @@ use super::{
     client_action::{ClientAction, SetSelectionType, SetTextType},
     full_width::{to_fullwidth, to_fullwidth_latin, to_halfwidth},
     input_mode::InputMode,
-    ipc_service::{converter_budget, magic_convert_in_background, Candidates, IPCService},
+    ipc_service::{
+        converter_budget, is_composition_lost, magic_convert_in_background, Candidates,
+        IPCService, PredictionCandidates,
+    },
     state::IMEState,
     text_util::{to_half_katakana, to_katakana},
     user_action::{consume_translation, Function, Navigation},
@@ -60,8 +63,8 @@ pub struct Composition {
     pub tip_composition: Option<ITfComposition>,
     // ComposingText.composition_id of the converter's composition holding
     // raw_input; None when the converter's content is not known to match
-    // (no composition yet, or after a failure): the next edit clears the
-    // converter and replays raw_input first
+    // (no composition yet, or after a failure): the next edit gives the
+    // converter raw_input back first (BeginComposition)
     pub composition_id: Option<u64>,
     // the AI conversion whose result the composition is waiting for
     pub magic_request: Option<MagicRequest>,
@@ -225,54 +228,172 @@ fn release_ended_composition(ipc_service: &mut IPCService) {
     }
 }
 
-/// Whether a response shows that the converter no longer holds the
-/// composition with id `held`: the server restarted, or another connection
-/// took the converter over and it started afresh.
-fn converter_lost_composition(held: Option<u64>, response: &Candidates) -> bool {
-    held.is_some_and(|held| held != response.composition_id)
+/// Records which composition of the converter `candidates` came from and
+/// its input, which is kept once, in `raw_input`.
+fn adopt(
+    composition_id: &mut Option<u64>,
+    raw_input: &mut String,
+    mut candidates: Candidates,
+) -> Candidates {
+    *composition_id = Some(candidates.composition_id);
+    *raw_input = std::mem::take(&mut candidates.input_text);
+    candidates
 }
 
-/// Makes the converter hold exactly `raw_input` as a new composition. When a
-/// connection takes the converter over, the server also forgets the text
-/// before the composition, so `resend_context` sends it again before the
-/// input is replayed. A new composition (no input yet) has just sent it.
+/// Gives the converter this composition's input `raw_input` back as a new
+/// composition, without converting it. The converter does not hold it: it
+/// was never told (no id yet), another connection took the converter over,
+/// or the server restarted. `context` is the text before the composition.
 fn restore_converter(
     ipc_service: &mut IPCService,
+    composition_id: &mut Option<u64>,
     raw_input: &str,
-    resend_context: &mut impl FnMut(),
-) -> Result<()> {
-    ipc_service.clear_text()?;
-    if !raw_input.is_empty() {
-        resend_context();
-        ipc_service.append_text(raw_input.to_string())?;
-    }
-    Ok(())
+    context: &dyn Fn() -> String,
+) -> Result<u64> {
+    let id = ipc_service
+        .begin_composition(context(), raw_input.to_string(), false)?
+        .composition_id;
+    *composition_id = Some(id);
+    Ok(id)
 }
 
-/// Applies `edit` to the converter's copy of this composition and records
-/// the converter's composition id and input. If the converter's content is
-/// unknown, or the response shows it lost the composition, the composition
-/// is replayed from `raw_input` (the input before this edit) so the edit
-/// applies to the text the user typed, not to an empty or foreign one.
+/// Applies `edit` to the converter's copy of this composition. Every edit
+/// names the composition, so the server refuses it when it does not hold
+/// that one any more; the input is then restored and the edit applied once
+/// more, to the text the user typed rather than to an empty or foreign one.
 fn edit_converter(
     ipc_service: &mut IPCService,
     composition_id: &mut Option<u64>,
     raw_input: &mut String,
-    mut resend_context: impl FnMut(),
-    mut edit: impl FnMut(&mut IPCService) -> Result<Candidates>,
+    context: impl Fn() -> String,
+    mut edit: impl FnMut(&mut IPCService, u64) -> Result<Candidates>,
 ) -> Result<Candidates> {
-    if composition_id.is_none() {
-        restore_converter(ipc_service, raw_input, &mut resend_context)?;
+    let id = match *composition_id {
+        Some(id) => id,
+        None => restore_converter(ipc_service, composition_id, raw_input, &context)?,
+    };
+    let candidates = match edit(ipc_service, id) {
+        Err(error) if is_composition_lost(&error) => {
+            tracing::warn!("The converter lost the composition; restoring its input");
+            let id = restore_converter(ipc_service, composition_id, raw_input, &context)?;
+            edit(ipc_service, id)?
+        }
+        result => result?,
+    };
+    Ok(adopt(composition_id, raw_input, candidates))
+}
+
+/// Types `text` into the composition. A composition the converter does not
+/// hold (a new one, or one it lost) is started with all of its input in a
+/// single call.
+fn append_to_converter(
+    ipc_service: &mut IPCService,
+    composition_id: &mut Option<u64>,
+    raw_input: &mut String,
+    context: impl Fn() -> String,
+    text: &str,
+) -> Result<Candidates> {
+    if let Some(id) = *composition_id {
+        match ipc_service.append_text(id, text.to_string()) {
+            Ok(candidates) => return Ok(adopt(composition_id, raw_input, candidates)),
+            Err(error) if is_composition_lost(&error) => {
+                tracing::warn!("The converter lost the composition; restoring its input");
+            }
+            Err(error) => return Err(error),
+        }
     }
-    let mut candidates = edit(ipc_service)?;
-    if converter_lost_composition(*composition_id, &candidates) {
-        tracing::warn!("The converter lost the composition; replaying its input");
-        restore_converter(ipc_service, raw_input, &mut resend_context)?;
-        candidates = edit(ipc_service)?;
+    let input = format!("{raw_input}{text}");
+    let candidates = ipc_service.begin_composition(context(), input, true)?;
+    Ok(adopt(composition_id, raw_input, candidates))
+}
+
+/// The candidate shown for a part of the composition: what the user saw,
+/// how many input units it stands for, and the converter's id for it.
+struct ShownCandidate {
+    text: String,
+    count: i32,
+    id: i32,
+}
+
+fn shown_candidate(candidates: &Candidates, index: i32) -> Option<ShownCandidate> {
+    let (text, _, count) = candidate_parts(candidates, index)?;
+    let id = *candidates.candidate_ids.get(usize::try_from(index).ok()?)?;
+    Some(ShownCandidate { text, count, id })
+}
+
+/// The id of the candidate in `candidates` that shows `shown`'s text for as
+/// many input units: the ids of a composition the converter lost do not
+/// apply to the one restored in its place.
+fn matching_candidate(candidates: &Candidates, shown: &ShownCandidate) -> Option<i32> {
+    (0..candidates.texts.len())
+        .filter_map(|index| i32::try_from(index).ok())
+        .find(|&index| {
+            candidate_parts(candidates, index)
+                .is_some_and(|(text, _, count)| text == shown.text && count == shown.count)
+        })
+        .and_then(|index| candidates.candidate_ids.get(index as usize).copied())
+        .filter(|id| *id >= 0)
+}
+
+/// After the converter lost the composition: restores its input and finds
+/// the candidate the user chose among the restored composition's.
+fn restore_candidate(
+    ipc_service: &mut IPCService,
+    composition_id: &mut Option<u64>,
+    raw_input: &str,
+    context: &dyn Fn() -> String,
+    shown: &ShownCandidate,
+) -> Result<(u64, Option<i32>)> {
+    let id = restore_converter(ipc_service, composition_id, raw_input, context)?;
+    let converted = ipc_service.request_conversion(id)?;
+    Ok((id, matching_candidate(&converted, shown)))
+}
+
+/// Learns `shown` for the start of the composition, which goes on.
+fn commit_to_converter(
+    ipc_service: &mut IPCService,
+    composition_id: &mut Option<u64>,
+    raw_input: &str,
+    context: impl Fn() -> String,
+    shown: &ShownCandidate,
+) -> Result<()> {
+    if let Some(id) = *composition_id {
+        match ipc_service.commit_candidate(id, shown.id) {
+            Ok(()) => return Ok(()),
+            Err(error) if is_composition_lost(&error) => {}
+            Err(error) => return Err(error),
+        }
     }
-    *composition_id = Some(candidates.composition_id);
-    *raw_input = candidates.input_text.clone();
-    Ok(candidates)
+    let (id, found) = restore_candidate(ipc_service, composition_id, raw_input, &context, shown)?;
+    if let Some(found) = found {
+        ipc_service.commit_candidate(id, found)?;
+    }
+    Ok(())
+}
+
+/// Ends the converter's composition after the whole of it was committed,
+/// learning `learnt` if given, and returns the predictions that may follow
+/// it. Without anything to learn nothing is sent: the next composition
+/// starts the converter over anyway.
+fn finish_converter(
+    ipc_service: &mut IPCService,
+    composition_id: &mut Option<u64>,
+    raw_input: &str,
+    context: impl Fn() -> String,
+    learnt: Option<&ShownCandidate>,
+) -> Result<PredictionCandidates> {
+    let Some(shown) = learnt else {
+        return Ok(PredictionCandidates::default());
+    };
+    if let Some(id) = *composition_id {
+        match ipc_service.finish_composition(id, shown.id, true) {
+            Ok(predictions) => return Ok(predictions),
+            Err(error) if is_composition_lost(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let (id, found) = restore_candidate(ipc_service, composition_id, raw_input, &context, shown)?;
+    ipc_service.finish_composition(id, found.unwrap_or(-1), found.is_some())
 }
 
 /// What a key that steps into the candidates does: move to the next one in
@@ -510,21 +631,7 @@ impl TextServiceFactory {
                 ),
                 UserAction::Enter => {
                     if composition.suffix.is_empty() {
-                        if composition.should_learn_candidate {
-                            (
-                                CompositionState::Selecting,
-                                vec![
-                                    ClientAction::CommitCandidate,
-                                    ClientAction::EndComposition,
-                                    ClientAction::LoadPredictions,
-                                ],
-                            )
-                        } else {
-                            (
-                                CompositionState::None,
-                                vec![ClientAction::CommitCandidate, ClientAction::EndComposition],
-                            )
-                        }
+                        (CompositionState::None, vec![ClientAction::CommitComposition])
                     } else {
                         (
                             CompositionState::Composing,
@@ -621,21 +728,7 @@ impl TextServiceFactory {
                 ),
                 UserAction::Enter => {
                     if composition.suffix.is_empty() {
-                        if composition.should_learn_candidate {
-                            (
-                                CompositionState::Selecting,
-                                vec![
-                                    ClientAction::CommitCandidate,
-                                    ClientAction::EndComposition,
-                                    ClientAction::LoadPredictions,
-                                ],
-                            )
-                        } else {
-                            (
-                                CompositionState::None,
-                                vec![ClientAction::CommitCandidate, ClientAction::EndComposition],
-                            )
-                        }
+                        (CompositionState::None, vec![ClientAction::CommitComposition])
                     } else {
                         (
                             CompositionState::Composing,
@@ -919,11 +1012,24 @@ impl TextServiceFactory {
         )
     }
 
-    /// Sends the converter the text before the composition again. The
-    /// document still shows `preview` and `suffix` before the caret.
-    fn resend_context(&self, preview: &str, suffix: &str) {
-        if let Err(error) = self.update_context(&format!("{preview}{suffix}")) {
-            tracing::warn!("Failed to send the text before the composition: {error:?}");
+    /// Tells the converter the text before the composition, which shows
+    /// `shown`, after a prefix was committed into the document. Without it
+    /// conversions only use an older context; a lost composition is restored
+    /// with the current one by the next edit.
+    fn send_context(
+        &self,
+        ipc_service: &mut IPCService,
+        composition_id: &mut Option<u64>,
+        shown: &str,
+    ) {
+        let Some(id) = *composition_id else {
+            return;
+        };
+        if let Err(error) = ipc_service.set_context(id, self.preceding_text(shown)) {
+            if is_composition_lost(&error) {
+                *composition_id = None;
+            }
+            tracing::warn!("Cannot send the text before the composition: {error:?}");
         }
     }
 
@@ -968,13 +1074,9 @@ impl TextServiceFactory {
         let mut transition = transition;
 
         let applied = (|| -> Result<()> {
-            // The text preceding the composition only changes when a composition
-            // starts or a prefix is committed (ShrinkText), so do not pay an edit
-            // session and a server round trip for it on every keystroke.
-            if actions.contains(&ClientAction::StartComposition) {
-                self.update_context(&preview)?;
-            }
-
+            // The text before the composition only changes when a composition
+            // starts (BeginComposition carries it) or a prefix is committed
+            // (ShrinkText), so it is not read on every keystroke.
             for action in actions {
                 match action {
                     ClientAction::StartComposition => {
@@ -1022,12 +1124,12 @@ impl TextServiceFactory {
                             InputMode::Latin => text.to_string(),
                         };
 
-                        candidates = edit_converter(
+                        candidates = append_to_converter(
                             &mut ipc_service,
                             &mut composition_id,
                             &mut raw_input,
-                            || self.resend_context(&preview, &suffix),
-                            |ipc| ipc.append_text(text.clone()),
+                            || self.preceding_text(&format!("{preview}{suffix}")),
+                            &text,
                         )?;
                         let hiragana = candidates.hiragana.clone();
                         let Some((text, sub_text, count)) =
@@ -1067,8 +1169,8 @@ impl TextServiceFactory {
                             &mut ipc_service,
                             &mut composition_id,
                             &mut raw_input,
-                            || self.resend_context(&preview, &suffix),
-                            |ipc| ipc.request_conversion(),
+                            || self.preceding_text(&format!("{preview}{suffix}")),
+                            |ipc, id| ipc.request_conversion(id),
                         )?;
                         if converted.texts.is_empty() {
                             continue;
@@ -1100,26 +1202,45 @@ impl TextServiceFactory {
                     }
                     ClientAction::CommitCandidate => {
                         if should_learn_candidate {
-                            if let Some(candidate_id) =
-                                candidates.candidate_ids.get(selection_index as usize)
-                            {
-                                ipc_service.commit_candidate(*candidate_id)?;
+                            if let Some(shown) = shown_candidate(&candidates, selection_index) {
+                                commit_to_converter(
+                                    &mut ipc_service,
+                                    &mut composition_id,
+                                    &raw_input,
+                                    || self.preceding_text(&format!("{preview}{suffix}")),
+                                    &shown,
+                                )?;
                             }
                         }
                         should_learn_candidate = false;
                     }
-                    ClientAction::LoadPredictions => {
-                        let predictions = match ipc_service.get_post_composition_predictions() {
-                            Ok(predictions) => predictions,
-                            Err(error) => {
-                                tracing::warn!("Failed to load post-composition predictions: {error:?}");
-                                candidates = Candidates::default();
-                                transition = CompositionState::None;
-                                ipc_service.hide_window()?;
-                                ipc_service.set_candidates(vec![])?;
-                                continue;
-                            }
-                        };
+                    ClientAction::CommitComposition => {
+                        let learnt = should_learn_candidate
+                            .then(|| shown_candidate(&candidates, selection_index))
+                            .flatten();
+                        let finished = finish_converter(
+                            &mut ipc_service,
+                            &mut composition_id,
+                            &raw_input,
+                            || self.preceding_text(&format!("{preview}{suffix}")),
+                            learnt.as_ref(),
+                        );
+                        // what the user saw is committed even if it was not learnt
+                        self.end_composition()?;
+                        selection_index = 0;
+                        corresponding_count = 0;
+                        preview.clear();
+                        suffix.clear();
+                        raw_input.clear();
+                        composition_id = None;
+                        raw_hiragana.clear();
+                        should_learn_candidate = false;
+                        transition = CompositionState::None;
+
+                        let predictions = finished.unwrap_or_else(|error| {
+                            tracing::warn!("Failed to learn the committed candidate: {error:?}");
+                            PredictionCandidates::default()
+                        });
                         if predictions.texts.is_empty() {
                             candidates = Candidates::default();
                             transition = CompositionState::None;
@@ -1135,14 +1256,6 @@ impl TextServiceFactory {
                                 is_converted: true,
                                 ..Candidates::default()
                             };
-                            selection_index = 0;
-                            preview.clear();
-                            suffix.clear();
-                            raw_input.clear();
-                            composition_id = None;
-                            raw_hiragana.clear();
-                            corresponding_count = 0;
-                            should_learn_candidate = false;
                             ipc_service.set_candidates(candidates.texts.clone())?;
                             ipc_service.set_selection(0)?;
                             ipc_service.show_window()?;
@@ -1258,8 +1371,8 @@ impl TextServiceFactory {
                             candidate_ids: vec![],
                             is_converted: true,
                             input_count: count,
-                            input_text: raw_input.clone(),
                             composition_id: candidates.composition_id,
+                            ..Candidates::default()
                         };
                         selection_index = 0;
                         corresponding_count = count;
@@ -1279,8 +1392,8 @@ impl TextServiceFactory {
                             &mut ipc_service,
                             &mut composition_id,
                             &mut raw_input,
-                            || self.resend_context(&preview, &suffix),
-                            |ipc| ipc.remove_text(),
+                            || self.preceding_text(&format!("{preview}{suffix}")),
+                            |ipc, id| ipc.remove_text(id),
                         )?;
                         let hiragana = candidates.hiragana.clone();
 
@@ -1419,8 +1532,8 @@ impl TextServiceFactory {
                             &mut ipc_service,
                             &mut composition_id,
                             &mut raw_input,
-                            || self.resend_context(&preview, &suffix),
-                            |ipc| ipc.shrink_text(corresponding_count),
+                            || self.preceding_text(&format!("{preview}{suffix}")),
+                            |ipc, id| ipc.shrink_text(id, corresponding_count),
                         )?;
                         let text = match mode {
                             InputMode::Kana => to_fullwidth(text),
@@ -1429,12 +1542,12 @@ impl TextServiceFactory {
                         candidates = if text.is_empty() {
                             shrunk
                         } else {
-                            edit_converter(
+                            append_to_converter(
                                 &mut ipc_service,
                                 &mut composition_id,
                                 &mut raw_input,
-                                || self.resend_context(&preview, &suffix),
-                                |ipc| ipc.append_text(text.clone()),
+                                || self.preceding_text(&format!("{preview}{suffix}")),
+                                &text,
                             )?
                         };
                         selection_index = 0;
@@ -1447,7 +1560,7 @@ impl TextServiceFactory {
                             let remaining = hiragana.clone();
                             self.shift_start(&preview, &remaining)?;
                             preview = remaining;
-                            self.update_context(&preview)?;
+                            self.send_context(&mut ipc_service, &mut composition_id, &preview);
                             suffix.clear();
                             raw_hiragana = hiragana;
                             should_learn_candidate = false;
@@ -1460,7 +1573,7 @@ impl TextServiceFactory {
 
                         corresponding_count = count;
                         preview = text.clone();
-                        self.update_context(&preview)?;
+                        self.send_context(&mut ipc_service, &mut composition_id, &preview);
                         suffix = sub_text.clone();
                         raw_hiragana = hiragana.clone();
                         should_learn_candidate =
@@ -1550,9 +1663,9 @@ impl TextServiceFactory {
 #[cfg(test)]
 mod tests {
     use super::{
-        candidate_is_learnable, candidate_parts, conversion_key_action, converter_lost_composition,
-        is_alt_backquote_key, magic_result_is_current, next_selection_index, pending_magic_request,
-        view_after_remove, Composition, CompositionState, MagicRequest,
+        candidate_is_learnable, candidate_parts, conversion_key_action, is_alt_backquote_key,
+        magic_result_is_current, matching_candidate, next_selection_index, pending_magic_request,
+        shown_candidate, view_after_remove, Composition, CompositionState, MagicRequest,
     };
     use crate::engine::{
         client_action::{ClientAction, SetSelectionType},
@@ -1768,16 +1881,32 @@ mod tests {
     }
 
     #[test]
-    fn composition_is_replayed_only_when_the_converter_changed_it() {
-        let response = Candidates {
-            composition_id: 7,
+    fn a_restored_composition_commits_the_candidate_the_user_saw() {
+        let candidates = |texts: &[&str], counts: &[i32], ids: &[i32]| Candidates {
+            texts: texts.iter().map(|text| text.to_string()).collect(),
+            sub_texts: vec![String::new(); texts.len()],
+            corresponding_count: counts.to_vec(),
+            candidate_ids: ids.to_vec(),
+            is_converted: true,
             ..Candidates::default()
         };
-        // the first edit of a composition adopts the converter's id
-        assert!(!converter_lost_composition(None, &response));
-        assert!(!converter_lost_composition(Some(7), &response));
-        // server restart, or another connection took the converter over
-        assert!(converter_lost_composition(Some(6), &response));
+        let before = candidates(&["今日は", "京は"], &[5, 5], &[0, 1]);
+        let shown = shown_candidate(&before, 1).unwrap();
+
+        // the restored composition lists the same candidates in another order
+        let restored = candidates(&["今日は", "京", "京は"], &[5, 3, 5], &[0, 1, 2]);
+        assert_eq!(matching_candidate(&restored, &shown), Some(2));
+
+        // the same text for a different part of the input is another candidate
+        let shorter = candidates(&["京は"], &[4], &[0]);
+        assert_eq!(matching_candidate(&shorter, &shown), None);
+
+        // the unconverted input has no id to learn
+        let raw = Candidates {
+            candidate_ids: vec![-1],
+            ..candidates(&["京は"], &[5], &[0])
+        };
+        assert_eq!(matching_candidate(&raw, &shown), None);
     }
 
     #[test]

@@ -426,6 +426,27 @@ impl IPCService {
     }
 }
 
+/// `message` as a request for the converter's composition `composition`: the
+/// server refuses it (ABORTED) if that is no longer the composition it holds
+/// for this connection.
+fn for_composition<T>(message: T, composition: u64) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert(
+        shared::proto::COMPOSITION_ID_METADATA,
+        tonic::metadata::MetadataValue::from(composition),
+    );
+    request
+}
+
+/// Whether the server refused a request because the converter no longer
+/// holds the composition it named: another connection took the converter
+/// over, or the server restarted.
+pub fn is_composition_lost(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<tonic::Status>()
+        .is_some_and(|status| status.code() == tonic::Code::Aborted)
+}
+
 /// Runs `$method` of the converter client on this thread, waiting at most
 /// CONVERTER_RPC_TIMEOUT and what is left of the current budget, and
 /// returns the response message.
@@ -442,31 +463,48 @@ macro_rules! converter_call {
 
 // implement methods to interact with kkc server
 impl IPCService {
+    /// Starts a new composition with `input` after `context`, the text
+    /// before it; with `convert` unset the input is only restored.
     #[tracing::instrument]
-    pub fn append_text(&mut self, text: String) -> anyhow::Result<Candidates> {
-        let request = tonic::Request::new(shared::proto::AppendTextRequest {
-            text_to_append: text,
+    pub fn begin_composition(
+        &mut self,
+        context: String,
+        input: String,
+        convert: bool,
+    ) -> anyhow::Result<Candidates> {
+        let request = tonic::Request::new(shared::proto::BeginCompositionRequest {
+            context,
+            input,
+            convert,
         });
+        let response = converter_call!(self, begin_composition(request))?;
+        Candidates::from_composing_text(response.composing_text)
+    }
 
+    #[tracing::instrument]
+    pub fn append_text(&mut self, composition: u64, text: String) -> anyhow::Result<Candidates> {
+        let request = for_composition(
+            shared::proto::AppendTextRequest {
+                text_to_append: text,
+            },
+            composition,
+        );
         let response = converter_call!(self, append_text(request))?;
-        let composing_text = response.composing_text;
-        Candidates::from_composing_text(composing_text)
+        Candidates::from_composing_text(response.composing_text)
     }
 
     #[tracing::instrument]
-    pub fn remove_text(&mut self) -> anyhow::Result<Candidates> {
-        let request = tonic::Request::new(shared::proto::RemoveTextRequest {});
+    pub fn remove_text(&mut self, composition: u64) -> anyhow::Result<Candidates> {
+        let request = for_composition(shared::proto::RemoveTextRequest {}, composition);
         let response = converter_call!(self, remove_text(request))?;
-        let composing_text = response.composing_text;
-        Candidates::from_composing_text(composing_text)
+        Candidates::from_composing_text(response.composing_text)
     }
 
     #[tracing::instrument]
-    pub fn request_conversion(&mut self) -> anyhow::Result<Candidates> {
-        let request = tonic::Request::new(shared::proto::RequestConversionRequest {});
+    pub fn request_conversion(&mut self, composition: u64) -> anyhow::Result<Candidates> {
+        let request = for_composition(shared::proto::RequestConversionRequest {}, composition);
         let response = converter_call!(self, request_conversion(request))?;
-        let composing_text = response.composing_text;
-        Candidates::from_composing_text(composing_text)
+        Candidates::from_composing_text(response.composing_text)
     }
 
     #[tracing::instrument]
@@ -477,12 +515,39 @@ impl IPCService {
         Ok(())
     }
 
+    /// Learns candidate `candidate_id` for the start of the composition, which
+    /// goes on with the rest of the input.
     #[tracing::instrument]
-    pub fn commit_candidate(&mut self, candidate_id: i32) -> anyhow::Result<()> {
-        let request = tonic::Request::new(shared::proto::CommitCandidateRequest { candidate_id });
+    pub fn commit_candidate(&mut self, composition: u64, candidate_id: i32) -> anyhow::Result<()> {
+        let request = for_composition(
+            shared::proto::CommitCandidateRequest { candidate_id },
+            composition,
+        );
         converter_call!(self, commit_candidate(request))?;
-
         Ok(())
+    }
+
+    /// Ends the composition, learning candidate `candidate_id` unless it is
+    /// negative; with `predictions` returns what may follow it.
+    #[tracing::instrument]
+    pub fn finish_composition(
+        &mut self,
+        composition: u64,
+        candidate_id: i32,
+        predictions: bool,
+    ) -> anyhow::Result<PredictionCandidates> {
+        let request = for_composition(
+            shared::proto::FinishCompositionRequest {
+                candidate_id,
+                predictions,
+            },
+            composition,
+        );
+        let response = converter_call!(self, finish_composition(request))?;
+        Ok(PredictionCandidates {
+            texts: response.suggestions.iter().map(|item| item.text.clone()).collect(),
+            prediction_ids: response.suggestions.iter().map(|item| item.prediction_id).collect(),
+        })
     }
 
     #[tracing::instrument]
@@ -491,16 +556,6 @@ impl IPCService {
         converter_call!(self, flush_learning(request))?;
 
         Ok(())
-    }
-
-    #[tracing::instrument]
-    pub fn get_post_composition_predictions(&mut self) -> anyhow::Result<PredictionCandidates> {
-        let request = tonic::Request::new(shared::proto::GetPostCompositionPredictionsRequest {});
-        let response = converter_call!(self, get_post_composition_predictions(request))?;
-        Ok(PredictionCandidates {
-            texts: response.suggestions.iter().map(|item| item.text.clone()).collect(),
-            prediction_ids: response.suggestions.iter().map(|item| item.prediction_id).collect(),
-        })
     }
 
     #[tracing::instrument]
@@ -521,17 +576,15 @@ impl IPCService {
     }
 
     #[tracing::instrument]
-    pub fn shrink_text(&mut self, offset: i32) -> anyhow::Result<Candidates> {
-        let request = tonic::Request::new(shared::proto::ShrinkTextRequest { offset });
+    pub fn shrink_text(&mut self, composition: u64, offset: i32) -> anyhow::Result<Candidates> {
+        let request = for_composition(shared::proto::ShrinkTextRequest { offset }, composition);
         let response = converter_call!(self, shrink_text(request))?;
-        let composing_text = response.composing_text;
-        Candidates::from_composing_text(composing_text)
+        Candidates::from_composing_text(response.composing_text)
     }
 
-    pub fn set_context(&mut self, context: String) -> anyhow::Result<()> {
-        let request = tonic::Request::new(shared::proto::SetContextRequest { context });
+    pub fn set_context(&mut self, composition: u64, context: String) -> anyhow::Result<()> {
+        let request = for_composition(shared::proto::SetContextRequest { context }, composition);
         converter_call!(self, set_context(request))?;
-
         Ok(())
     }
 }

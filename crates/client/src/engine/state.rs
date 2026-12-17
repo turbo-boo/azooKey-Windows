@@ -1,4 +1,4 @@
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use super::{
     input_mode::InputMode,
@@ -22,11 +22,12 @@ unsafe impl Sync for IMEState {}
 unsafe impl Send for IMEState {}
 
 impl IMEState {
+    /// Every user holds the lock only for a read or an assignment, never
+    /// across a call (COM, IPC) that could come back into the text service,
+    /// so waiting for it is short and cannot deadlock. Failing instead when
+    /// another UI thread held it made a key look as if the server was gone.
     pub fn get() -> anyhow::Result<MutexGuard<'static, IMEState>> {
-        match IME_STATE.try_lock() {
-            Ok(guard) => Ok(guard),
-            Err(e) => anyhow::bail!("Failed to lock state: {:?}", e),
-        }
+        Ok(IME_STATE.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Returns the server connection, connecting first if the server was not
@@ -50,9 +51,8 @@ impl IMEState {
             return Ok(ipc_service);
         }
 
-        // Connect without holding the lock: IMEState::get only tries to lock,
-        // so other threads' keys and the language bar icon would fail while
-        // this waits for the server.
+        // Connect without holding the lock: other threads' keys and the
+        // language bar icon would wait for it meanwhile.
         let mut ipc_service = IPCService::new()?;
         ipc_service.probe()?;
 

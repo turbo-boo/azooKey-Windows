@@ -15,7 +15,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use hyper_util::rt::TokioIo;
 use shared::proto::{
     azookey_service_client::AzookeyServiceClient, window_service_client::WindowServiceClient,
-    AppendTextRequest, ClearTextRequest, EmptyResponse, MoveCursorRequest, RequestConversionRequest,
+    AppendTextRequest, BeginCompositionRequest, ClearTextRequest, EmptyResponse,
+    FinishCompositionRequest, MoveCursorRequest, PingRequest, RequestConversionRequest,
     RemoveTextRequest, SetCandidateRequest, SetInputModeRequest, SetSelectionRequest,
     ShrinkTextRequest,
 };
@@ -317,6 +318,150 @@ async fn check_isolation(
     Ok(())
 }
 
+/// `message` as a request for the composition `id` (COMPOSITION_ID_METADATA).
+fn for_composition<T>(message: T, id: u64) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert(
+        shared::proto::COMPOSITION_ID_METADATA,
+        id.to_string().parse().expect("a number is valid metadata"),
+    );
+    request
+}
+
+fn is_aborted<T: std::fmt::Debug>(result: &Result<tonic::Response<T>, tonic::Status>) -> bool {
+    matches!(result, Err(status) if status.code() == tonic::Code::Aborted)
+}
+
+/// What the IME relies on to keep its composition when other applications
+/// use the converter: Ping leaves it alone, an edit naming a composition
+/// that was replaced is refused, and BeginComposition/FinishComposition
+/// start and end one in a call.
+async fn check_protocol(
+    owner: &mut AzookeyServiceClient<Channel>,
+    server_pipe: &str,
+) -> Result<()> {
+    let mut other = AzookeyServiceClient::new(wait_for(server_pipe, CALL_TIMEOUT).await?);
+    let mut samples = Vec::new();
+
+    let begun = timed(
+        &mut samples,
+        owner.begin_composition(BeginCompositionRequest {
+            context: "天気は\rきょうは".to_string(),
+            input: "ka".to_string(),
+            convert: true,
+        }),
+    )
+    .await?
+    .composing_text
+    .context("BeginComposition returned no composing text")?;
+    ensure!(begun.hiragana == "か", "BeginComposition(\"ka\") showed {:?}", begun.hiragana);
+    let id = begun.composition_id;
+
+    timed(&mut samples, other.ping(PingRequest {})).await?;
+    let kept = timed(
+        &mut samples,
+        owner.append_text(for_composition(
+            AppendTextRequest {
+                text_to_append: "i".to_string(),
+            },
+            id,
+        )),
+    )
+    .await?
+    .composing_text
+    .context("AppendText returned no composing text")?;
+    ensure!(
+        kept.hiragana == "かい" && kept.composition_id == id,
+        "after another connection's Ping the owner had {:?} in composition {} (expected かい in {id})",
+        kept.hiragana,
+        kept.composition_id
+    );
+
+    let stale = owner
+        .append_text(for_composition(
+            AppendTextRequest {
+                text_to_append: "u".to_string(),
+            },
+            id.wrapping_add(1),
+        ))
+        .await;
+    ensure!(is_aborted(&stale), "an edit naming another composition returned {stale:?}");
+
+    timed(&mut samples, other.clear_text(ClearTextRequest {})).await?;
+    let lost = owner
+        .append_text(for_composition(
+            AppendTextRequest {
+                text_to_append: "u".to_string(),
+            },
+            id,
+        ))
+        .await;
+    ensure!(is_aborted(&lost), "an edit after another connection took over returned {lost:?}");
+    let lost_commit = owner
+        .finish_composition(for_composition(
+            FinishCompositionRequest {
+                candidate_id: 0,
+                predictions: false,
+            },
+            id,
+        ))
+        .await;
+    ensure!(
+        is_aborted(&lost_commit),
+        "a commit after another connection took over returned {lost_commit:?}"
+    );
+
+    let restored = timed(
+        &mut samples,
+        owner.begin_composition(BeginCompositionRequest {
+            context: String::new(),
+            input: "kai".to_string(),
+            convert: false,
+        }),
+    )
+    .await?
+    .composing_text
+    .context("BeginComposition returned no composing text")?;
+    ensure!(
+        restored.hiragana == "かい" && !restored.is_converted && restored.composition_id != id,
+        "restoring \"kai\" gave {:?} (converted: {}) in composition {}",
+        restored.hiragana,
+        restored.is_converted,
+        restored.composition_id
+    );
+
+    let finished = timed(
+        &mut samples,
+        owner.finish_composition(for_composition(
+            FinishCompositionRequest {
+                candidate_id: -1,
+                predictions: false,
+            },
+            restored.composition_id,
+        )),
+    )
+    .await?;
+    ensure!(
+        finished.suggestions.is_empty(),
+        "FinishComposition without predictions returned {:?}",
+        finished.suggestions
+    );
+    let after = timed(&mut samples, owner.move_cursor(MoveCursorRequest { offset: 0 }))
+        .await?
+        .composing_text
+        .context("MoveCursor returned no composing text")?;
+    ensure!(
+        after.hiragana.is_empty() && after.composition_id != restored.composition_id,
+        "after FinishComposition the converter held {:?} in composition {}",
+        after.hiragana,
+        after.composition_id
+    );
+
+    timed(&mut samples, owner.clear_text(ClearTextRequest {})).await?;
+    report("protocol RPCs", &samples);
+    Ok(())
+}
+
 /// Title of ui.exe's candidate window.
 const CANDIDATE_WINDOW: &str = "CandidateList";
 
@@ -437,6 +582,9 @@ async fn main() -> Result<()> {
     }
     if let Err(error) = check_isolation(&mut converter_client, &server_pipe).await {
         failures.push(format!("composition isolation: {error:#}"));
+    }
+    if let Err(error) = check_protocol(&mut converter_client, &server_pipe).await {
+        failures.push(format!("composition protocol: {error:#}"));
     }
     if let Err(error) = check_window(&mut WindowServiceClient::new(window), &ui_pipe).await {
         failures.push(format!("candidate window: {error:#}"));

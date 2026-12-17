@@ -507,14 +507,6 @@ impl IPCService {
         Candidates::from_composing_text(response.composing_text)
     }
 
-    #[tracing::instrument]
-    pub fn clear_text(&mut self) -> anyhow::Result<()> {
-        let request = tonic::Request::new(shared::proto::ClearTextRequest {});
-        converter_call!(self, clear_text(request))?;
-
-        Ok(())
-    }
-
     /// Learns candidate `candidate_id` for the start of the composition, which
     /// goes on with the rest of the input.
     #[tracing::instrument]
@@ -566,13 +558,6 @@ impl IPCService {
             texts: response.suggestions.iter().map(|item| item.text.clone()).collect(),
             prediction_ids: response.suggestions.iter().map(|item| item.prediction_id).collect(),
         })
-    }
-
-    #[tracing::instrument]
-    pub fn clear_post_composition_predictions(&mut self) -> anyhow::Result<()> {
-        let request = tonic::Request::new(shared::proto::ClearPostCompositionPredictionsRequest {});
-        converter_call!(self, clear_post_composition_predictions(request))?;
-        Ok(())
     }
 
     #[tracing::instrument]

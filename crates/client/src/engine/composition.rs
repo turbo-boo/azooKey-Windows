@@ -212,17 +212,13 @@ fn same_object<T: Interface>(a: &T, b: &T) -> bool {
     }
 }
 
-/// Hides the candidates and clears the converter after the TSF composition
-/// ended. The engine has already forgotten the composition, so a failure
-/// here must not undo that: the window shows candidates of a finished
-/// composition at worst, and edit_converter clears the converter again
-/// before the next composition uses it.
+/// Hides the candidates after the TSF composition ended. The engine has
+/// already forgotten the composition, so a failure here must not undo that.
+/// The converter is not told: the next composition starts it over
+/// (BeginComposition), and nothing here waits for the server, which may
+/// run inside a lock of the document (focus changes, mode switches).
 fn release_ended_composition(ipc_service: &mut IPCService) {
-    let results = [
-        ipc_service.hide_window(),
-        ipc_service.set_candidates(vec![]),
-        ipc_service.clear_text(),
-    ];
+    let results = [ipc_service.hide_window(), ipc_service.set_candidates(vec![])];
     for error in results.into_iter().filter_map(Result::err) {
         tracing::warn!("Cleanup after the composition ended failed: {error:?}");
     }
@@ -1114,9 +1110,6 @@ impl TextServiceFactory {
                         transition = CompositionState::None;
 
                         release_ended_composition(&mut ipc_service);
-                        if let Err(error) = ipc_service.clear_post_composition_predictions() {
-                            tracing::warn!("Failed to clear prediction state while cancelling: {error:?}");
-                        }
                     }
                     ClientAction::AppendText(text) => {
                         let text = match mode {
@@ -1322,7 +1315,7 @@ impl TextServiceFactory {
                         should_learn_candidate = false;
                     }
                     ClientAction::DismissPredictions => {
-                        ipc_service.clear_post_composition_predictions()?;
+                        // the server forgets them when the next composition starts
                         candidates = Candidates::default();
                         selection_index = 0;
                         preview.clear();
@@ -1479,10 +1472,6 @@ impl TextServiceFactory {
                         composition_id = None;
                         raw_hiragana.clear();
                         should_learn_candidate = false;
-                        // the next composition clears the converter anyway
-                        if let Err(error) = ipc_service.clear_text() {
-                            tracing::warn!("Failed to clear the converter: {error:?}");
-                        }
                     }
                     ClientAction::SetSelection(selection) => {
                         let candidates = {

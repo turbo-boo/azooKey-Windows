@@ -370,25 +370,26 @@ fn latin_mode_passes_letters_through(host: &Host) -> Result<()> {
     Ok(())
 }
 
-/// Moving to another document mid-composition leaves the text in the
-/// first one; the next key composes in the new one only.
+/// Moving to another document mid-composition ends the composition there
+/// and leaves its text; the next key composes in the new one only.
 fn focus_change_keeps_the_text_in_its_document(host: &Host) -> Result<()> {
     let (first, second) = (&host.first, &host.second);
     let first_before = first.text();
     let second_before = second.text();
     host.type_romaji("ka")?;
     host.focus(second)?;
-    host.type_romaji("a")?;
     let result = (|| {
+        // before the next key, which would end it as well
         ensure!(
-            first.compositions()? == 0,
-            "the first document still has a composition after the focus moved"
+            wait_until(ASYNC_DEADLINE, || Ok(first.compositions()? == 0))?,
+            "moving the focus left the composition in the first document open"
         );
         ensure!(
             first.after(&first_before) == "か",
             "the first document ended with {:?} instead of the typed \"か\"",
             first.after(&first_before)
         );
+        host.type_romaji("a")?;
         ensure!(
             second.after(&second_before) == "あ",
             "the second document shows {:?} instead of \"あ\"",

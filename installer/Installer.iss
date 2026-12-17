@@ -105,15 +105,15 @@ end;
 // Older versions installed the settings app per user (%LOCALAPPDATA%\Azookey,
 // registered under HKCU). Its uninstaller can be replaced without elevation,
 // so it is run only as the original user, and not at all when that user's
-// token is elevated (Setup started from an elevated process). Runs before the
-// new per-machine copy is installed, which uses the same shortcut names.
-<event('PrepareToInstall')>
-function Azookey_RemovePerUserSettingsApp(var NeedsRestart: Boolean): String;
+// token is elevated (Setup started from an elevated process). Runs right
+// before the new per-machine copy is installed, which uses the same shortcut
+// names, once the downloads it waited for are done: cancelling Setup before
+// then keeps the old copy.
+procedure RemovePerUserSettingsApp();
 var
   Script: String;
   ResultCode: Integer;
 begin
-  Result := '';
   Script :=
     '$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); ' +
     'if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 }; ' +
@@ -205,6 +205,8 @@ begin
   try
     if Azookey_IsTrustedDependency(Staged) then
     begin
+      if CompareText(ExtractFileName(Filename), '{#SettingsAppSetup}') = 0 then
+        RemovePerUserSettingsApp();
       // The installers unpack and load their own helpers (NSIS plugins, the
       // WebView2 runtime download) in TEMP; keep those out of the user's
       // reach as well.
@@ -531,6 +533,12 @@ begin
     DeleteOrScheduleFile(Dir + '\' + Files[I]);
 end;
 
+var
+  // An install of an older version in another directory, removed once the
+  // new files are installed, and its uninstaller files there.
+  LegacyDir: String;
+  LegacyUninstaller: String;
+
 <event('PrepareToInstall')>
 function Azookey_PrepareToInstall(var NeedsRestart: Boolean): String;
 var
@@ -545,7 +553,10 @@ begin
   if (OldDir <> '') and (CompareText(OldDir, AppDir) <> 0) and DirExists(OldDir) then
   begin
     StopAzookeyProcesses(OldDir);
-    RemoveLegacyInstall(OldDir, LegacyUninstallerFiles(OldDir));
+    // Removed after the new files are installed: a setup cancelled or failed
+    // before then leaves the old install in place.
+    LegacyDir := OldDir;
+    LegacyUninstaller := LegacyUninstallerFiles(OldDir);
   end;
 end;
 
@@ -553,6 +564,8 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
+    if LegacyDir <> '' then
+      RemoveLegacyInstall(LegacyDir, LegacyUninstaller);
     // Remove the legacy script before replacing the scheduled task.
     DeleteFile(ExpandConstant('{app}\launch.vbs'));
     RegisterStartupTask();

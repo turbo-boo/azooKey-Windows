@@ -82,6 +82,16 @@ impl Composition {
             )
     }
 
+    /// A TSF composition the engine does not edit: one that actions started
+    /// before they failed, so the engine never took the composing state.
+    fn orphaned_tip_composition(&self) -> bool {
+        self.tip_composition.is_some()
+            && matches!(
+                self.state,
+                CompositionState::None | CompositionState::Selecting
+            )
+    }
+
     /// Forgets the composition's text, candidates and pending AI request.
     /// The TSF composition is left to the edit sessions that manage it.
     pub fn reset(&mut self) {
@@ -1591,6 +1601,12 @@ impl TextServiceFactory {
             if composition.lost_tip_composition() {
                 composition.reset();
                 window::hide();
+            } else if composition.orphaned_tip_composition() {
+                // e.g. the converter failed on the first key: nothing could
+                // edit or end this composition, and keys would go into it
+                drop(composition);
+                drop(text_service);
+                self.end_composition_without_converter(false)?;
             }
             return Err(error);
         }

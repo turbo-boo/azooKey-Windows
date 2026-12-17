@@ -12,7 +12,7 @@ use super::{
     client_action::{ClientAction, SetSelectionType, SetTextType},
     full_width::{to_fullwidth, to_fullwidth_latin, to_halfwidth},
     input_mode::InputMode,
-    ipc_service::{magic_convert_in_background, Candidates, IPCService},
+    ipc_service::{converter_budget, magic_convert_in_background, Candidates, IPCService},
     state::IMEState,
     text_util::{to_half_katakana, to_katakana},
     user_action::{consume_translation, Function, Navigation},
@@ -394,6 +394,7 @@ impl TextServiceFactory {
         if context.is_none() {
             return Ok(None);
         };
+        let _budget = converter_budget();
 
         // Without the server nothing can be converted; let the key reach the
         // app. An active composition is committed first (handle_key), so a
@@ -765,6 +766,7 @@ impl TextServiceFactory {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Result<bool> {
+        let _budget = converter_budget();
         if let Some(context) = context {
             self.end_composition_in_other_document(context)?;
             self.borrow_mut()?.context = Some(context.clone());
@@ -931,6 +933,7 @@ impl TextServiceFactory {
         actions: &[ClientAction],
         transition: CompositionState,
     ) -> Result<()> {
+        let _budget = converter_budget();
         #[allow(clippy::let_and_return)]
         let (composition, mode) = {
             let text_service = self.borrow()?;

@@ -4,6 +4,7 @@ use shared::proto::{
     azookey_service_client::AzookeyServiceClient, window_service_client::WindowServiceClient,
 };
 use std::{
+    cell::Cell,
     future::Future,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -99,6 +100,46 @@ fn with_pause<T>(f: impl FnOnce(&mut Pause) -> T) -> T {
 /// Whether the converter may be called now; see [`Availability`].
 pub fn converter_availability() -> Availability {
     with_pause(|pause| pause.check(Instant::now()))
+}
+
+thread_local! {
+    /// When the converter calls of the event handled on this thread must be
+    /// done; see [`converter_budget`].
+    static CALL_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Gives the converter calls this thread makes until the returned value is
+/// dropped one CONVERTER_RPC_TIMEOUT together: a key that needs several
+/// calls (restoring a composition, then editing it) must not stall the
+/// application for a whole deadline per call. A budget taken while another
+/// is in force shares the outer one.
+pub fn converter_budget() -> ConverterBudget {
+    let nested = CALL_DEADLINE.get().is_some();
+    if !nested {
+        CALL_DEADLINE.set(Some(Instant::now() + CONVERTER_RPC_TIMEOUT));
+    }
+    ConverterBudget { nested }
+}
+
+pub struct ConverterBudget {
+    nested: bool,
+}
+
+impl Drop for ConverterBudget {
+    fn drop(&mut self) {
+        if !self.nested {
+            CALL_DEADLINE.set(None);
+        }
+    }
+}
+
+/// How long the next converter call may take: `limit`, cut to what is left
+/// of the current budget.
+fn call_timeout(limit: Duration) -> Duration {
+    match CALL_DEADLINE.get() {
+        Some(deadline) => deadline.saturating_duration_since(Instant::now()).min(limit),
+        None => limit,
+    }
 }
 
 // connect to kkc server
@@ -348,8 +389,8 @@ impl IPCService {
     pub fn probe(&mut self) -> Result<()> {
         let request = tonic::Request::new(shared::proto::PingRequest {});
         let runtime = self.runtime.clone();
-        let result =
-            block_on_with_deadline(&runtime, PROBE_TIMEOUT, self.azookey_client.ping(request));
+        let timeout = call_timeout(PROBE_TIMEOUT);
+        let result = block_on_with_deadline(&runtime, timeout, self.azookey_client.ping(request));
         match result {
             Ok(response) => {
                 // an error reply still comes from a server that answers
@@ -359,20 +400,21 @@ impl IPCService {
             }
             Err(_) => {
                 with_pause(|pause| pause.start(Instant::now()));
-                anyhow::bail!("server did not answer the probe within {PROBE_TIMEOUT:?}")
+                anyhow::bail!("server did not answer the probe within {timeout:?}")
             }
         }
     }
 
     fn finish<T>(
         &mut self,
+        timeout: Duration,
         result: Result<Result<tonic::Response<T>, tonic::Status>, time::error::Elapsed>,
     ) -> Result<T> {
         match result {
             Ok(response) => Ok(response?.into_inner()),
             Err(_) => {
                 with_pause(|pause| pause.start(Instant::now()));
-                anyhow::bail!("server did not answer within {CONVERTER_RPC_TIMEOUT:?}")
+                anyhow::bail!("server did not answer within {timeout:?}")
             }
         }
     }
@@ -385,17 +427,16 @@ impl IPCService {
 }
 
 /// Runs `$method` of the converter client on this thread, waiting at most
-/// CONVERTER_RPC_TIMEOUT, and returns the response message.
+/// CONVERTER_RPC_TIMEOUT and what is left of the current budget, and
+/// returns the response message.
 macro_rules! converter_call {
     ($self:ident, $method:ident($request:expr)) => {{
         $self.ensure_responsive()?;
         let runtime = $self.runtime.clone();
-        let result = block_on_with_deadline(
-            &runtime,
-            CONVERTER_RPC_TIMEOUT,
-            $self.azookey_client.$method($request),
-        );
-        $self.finish(result)
+        let timeout = call_timeout(CONVERTER_RPC_TIMEOUT);
+        let result =
+            block_on_with_deadline(&runtime, timeout, $self.azookey_client.$method($request));
+        $self.finish(timeout, result)
     }};
 }
 
@@ -536,8 +577,8 @@ impl IPCService {
 #[cfg(test)]
 mod tests {
     use super::{
-        block_on_with_deadline, current_thread_runtime, Availability, Pause,
-        PAUSE_AFTER_MISSED_DEADLINE,
+        block_on_with_deadline, call_timeout, converter_budget, current_thread_runtime,
+        Availability, Pause, CONVERTER_RPC_TIMEOUT, PAUSE_AFTER_MISSED_DEADLINE,
     };
     use std::time::{Duration, Instant};
 
@@ -557,6 +598,22 @@ mod tests {
 
         let answered = block_on_with_deadline(&runtime, Duration::from_secs(5), async { 7 });
         assert_eq!(answered.ok(), Some(7));
+    }
+
+    #[test]
+    fn calls_of_one_key_share_one_deadline() {
+        assert_eq!(call_timeout(CONVERTER_RPC_TIMEOUT), CONVERTER_RPC_TIMEOUT);
+        {
+            let _key = converter_budget();
+            std::thread::sleep(Duration::from_millis(50));
+            let nested = converter_budget();
+            let left = call_timeout(CONVERTER_RPC_TIMEOUT);
+            assert!(left <= CONVERTER_RPC_TIMEOUT - Duration::from_millis(50));
+            drop(nested);
+            // the outer budget is still in force
+            assert!(call_timeout(CONVERTER_RPC_TIMEOUT) <= left);
+        }
+        assert_eq!(call_timeout(CONVERTER_RPC_TIMEOUT), CONVERTER_RPC_TIMEOUT);
     }
 
     #[test]

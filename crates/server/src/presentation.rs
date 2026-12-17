@@ -11,6 +11,8 @@ pub enum CompositionEdit {
     Deleted,
     /// The user asked for conversion (Space) or committed a prefix.
     ConversionRequested,
+    /// The client restored its input to go on editing it; nothing is shown.
+    Restored,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +30,7 @@ pub fn presentation(edit: CompositionEdit, live_conversion: bool, hiragana: &str
             rich_candidates: true,
         },
         // after a deletion the hiragana is always shown
-        CompositionEdit::Deleted => Presentation::Hiragana,
+        CompositionEdit::Deleted | CompositionEdit::Restored => Presentation::Hiragana,
         // a single character is not live-converted
         CompositionEdit::Typed if live_conversion && hiragana.chars().count() > 1 => {
             Presentation::Converted {
@@ -57,6 +59,11 @@ mod tests {
     #[test]
     fn deletion_shows_hiragana_even_with_live_conversion() {
         assert_eq!(presentation(Deleted, true, "きょうは"), Hiragana);
+    }
+
+    #[test]
+    fn restoring_does_not_convert() {
+        assert_eq!(presentation(Restored, true, "きょうは"), Hiragana);
     }
 
     #[test]

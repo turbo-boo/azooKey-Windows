@@ -5,9 +5,11 @@ use tonic_reflection::server::Builder as ReflectionBuilder;
 
 use shared::proto::azookey_service_server::{AzookeyService, AzookeyServiceServer};
 use shared::proto::{
-    AppendTextRequest, AppendTextResponse, ClearTextRequest, ClearTextResponse, ComposingText,
+    AppendTextRequest, AppendTextResponse, BeginCompositionRequest, BeginCompositionResponse,
+    ClearTextRequest, ClearTextResponse, ComposingText,
     ClearPostCompositionPredictionsRequest, ClearPostCompositionPredictionsResponse,
-    CommitPredictionRequest, CommitPredictionResponse, GetPostCompositionPredictionsRequest,
+    CommitPredictionRequest, CommitPredictionResponse, FinishCompositionRequest,
+    FinishCompositionResponse, GetPostCompositionPredictionsRequest,
     GetPostCompositionPredictionsResponse, MagicConvertRequest, MagicConvertResponse,
     MoveCursorRequest, MoveCursorResponse, PingRequest, PingResponse, PredictionSuggestion,
     RemoveTextRequest, RemoveTextResponse, RequestConversionRequest, RequestConversionResponse,
@@ -215,6 +217,16 @@ fn flush_learning_in_background() {
         }
         PENDING.store(false, Ordering::Relaxed);
     });
+}
+
+/// The text after the last line break of the text before the composition,
+/// which is what the converter takes as the composition's context.
+fn last_paragraph(context: &str) -> &str {
+    context
+        .split('\r')
+        .filter(|s| !s.is_empty())
+        .last()
+        .unwrap_or_default()
 }
 
 /// The text the converter is given crosses the FFI as a C string, which
@@ -608,14 +620,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         request: Request<shared::proto::SetContextRequest>,
     ) -> Result<Response<shared::proto::SetContextResponse>, Status> {
-        let context = request.get_ref().context.as_str();
-        let trimmed_context = context
-            .split('\r')
-            .filter(|s| !s.is_empty())
-            .last()
-            .unwrap_or_default();
-
-        let context = c_string(trimmed_context)?;
+        let context = c_string(last_paragraph(&request.get_ref().context))?;
         // the context belongs to the composition about to start or going on
         claim_composition(&request)?;
 
@@ -692,6 +697,65 @@ impl AzookeyService for MyAzookeyService {
 
     async fn ping(&self, _: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
         Ok(Response::new(PingResponse {}))
+    }
+
+    async fn begin_composition(
+        &self,
+        request: Request<BeginCompositionRequest>,
+    ) -> Result<Response<BeginCompositionResponse>, Status> {
+        let connection = caller(&request)?.connection();
+        let BeginCompositionRequest {
+            context,
+            input,
+            convert,
+        } = request.get_ref();
+        let context = c_string(last_paragraph(context))?;
+        let input = c_string(input)?;
+
+        take_composition(connection);
+        clear_text();
+        clear_post_composition_predictions();
+        reload_learning_if_changed();
+        reload_settings_if_changed();
+        unsafe { SetContext(context.as_ptr()) };
+        let composing_text = if input.is_empty() {
+            RawComposingText {
+                text: String::new(),
+                cursor: 0,
+            }
+        } else {
+            add_text(&input)
+        };
+        let edit = if *convert {
+            CompositionEdit::Typed
+        } else {
+            CompositionEdit::Restored
+        };
+        Ok(Response::new(BeginCompositionResponse {
+            composing_text: Some(composing_text_response(composing_text, edit)),
+        }))
+    }
+
+    async fn finish_composition(
+        &self,
+        request: Request<FinishCompositionRequest>,
+    ) -> Result<Response<FinishCompositionResponse>, Status> {
+        claim_composition(&request)?;
+        let FinishCompositionRequest {
+            candidate_id,
+            predictions,
+        } = *request.get_ref();
+        if candidate_id >= 0 {
+            unsafe { CommitCandidate(candidate_id) };
+        }
+        clear_text();
+        let suggestions = if predictions {
+            get_post_composition_predictions()
+        } else {
+            clear_post_composition_predictions();
+            vec![]
+        };
+        Ok(Response::new(FinishCompositionResponse { suggestions }))
     }
 
     async fn clear_post_composition_predictions(

@@ -127,6 +127,31 @@ message ClearPostCompositionPredictionsResponse {}
 message PingRequest {}
 message PingResponse {}
 
+// Starts a new composition for the caller in one call: what ClearText,
+// SetContext(context) and AppendText(input) do in turn. With convert unset
+// the converter does not convert (the response shows the input as typed):
+// a client restoring a composition it is about to edit sets it so.
+message BeginCompositionRequest {
+  string context = 1;
+  string input = 2;
+  bool convert = 3;
+}
+message BeginCompositionResponse {
+  ComposingText composing_text = 1;
+}
+
+// Ends the caller's composition in one call: commits candidate_id as
+// CommitCandidate does (nothing when it is negative), starts over as
+// ClearText does, and with predictions set returns what
+// GetPostCompositionPredictions would.
+message FinishCompositionRequest {
+  int32 candidate_id = 1;
+  bool predictions = 2;
+}
+message FinishCompositionResponse {
+  repeated PredictionSuggestion suggestions = 1;
+}
+
 
 // Service definition for text editing operations.
 //
@@ -135,10 +160,12 @@ message PingResponse {}
 // SetContext, CommitCandidate and the post-composition prediction RPCs act
 // on the composition of the calling connection: when another connection
 // made the last of these calls, the converter starts over first (new
-// composition_id, no predictions, no context). A request to one of them,
-// other than ClearText, that carries the COMPOSITION_ID_METADATA key (the
-// composition_id in decimal) instead fails with ABORTED and changes nothing
-// unless the caller holds the converter and that is its composition_id: a
+// composition_id, no predictions, no context); BeginComposition and
+// FinishComposition act like the calls they combine. A request to one of
+// them, other than ClearText and BeginComposition, that carries the
+// COMPOSITION_ID_METADATA key (the composition_id in decimal) instead
+// fails with ABORTED and changes nothing unless the caller holds the
+// converter and that is its composition_id: a
 // client that edits a known composition learns that it was lost instead of
 // editing or committing the new one. Ping only answers, so a client can
 // check that the server responds without touching anyone's composition.
@@ -161,4 +188,6 @@ service AzookeyService {
   rpc CommitPrediction (CommitPredictionRequest) returns (CommitPredictionResponse);
   rpc ClearPostCompositionPredictions (ClearPostCompositionPredictionsRequest) returns (ClearPostCompositionPredictionsResponse);
   rpc Ping (PingRequest) returns (PingResponse);
+  rpc BeginComposition (BeginCompositionRequest) returns (BeginCompositionResponse);
+  rpc FinishComposition (FinishCompositionRequest) returns (FinishCompositionResponse);
 }

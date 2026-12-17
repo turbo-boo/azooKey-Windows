@@ -349,8 +349,8 @@ public struct ComposingText: Sendable {
         let cursorDelta = self.convertTarget.count - newConvertTarget.count
         self.convertTarget = newConvertTarget
         self.convertTargetCursorPosition -= cursorDelta
-        // もしも左端にカーソルが位置していたら、文頭に移動させる
-        if self.convertTargetCursorPosition == 0 {
+        // もしも左端（または確定した部分の中）にカーソルが位置していたら、文末に移動させる
+        if self.convertTargetCursorPosition <= 0 {
             self.convertTargetCursorPosition = self.convertTarget.count
         }
     }

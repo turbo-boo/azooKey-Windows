@@ -222,13 +222,20 @@ struct Host {
     second: Document,
 }
 
+/// The key down and key up lParam of `key`.
+fn key_lparams(key: u16) -> (LPARAM, LPARAM) {
+    let scan = unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC) } as isize;
+    (
+        LPARAM(1 | (scan << 16)),
+        LPARAM(1 | (scan << 16) | (1 << 30) | (1 << 31)),
+    )
+}
+
 impl Host {
     /// Sends one key press and release; true when the IME ate the key
     /// press, false when it would have reached the application.
     fn key(&self, key: u16) -> Result<bool> {
-        let scan = unsafe { MapVirtualKeyW(key.into(), MAPVK_VK_TO_VSC) } as isize;
-        let down = LPARAM(1 | (scan << 16));
-        let up = LPARAM(1 | (scan << 16) | (1 << 30) | (1 << 31));
+        let (down, up) = key_lparams(key);
         let eaten = unsafe {
             let eaten = if self.keystrokes.TestKeyDown(WPARAM(key.into()), down)?.as_bool() {
                 self.keystrokes.KeyDown(WPARAM(key.into()), down)?.as_bool()
@@ -355,6 +362,43 @@ fn down_moves_within_the_live_candidates(host: &Host) -> Result<()> {
     host.press(VK_ESCAPE, "Escape")?;
     ensure!(doc.text() == before, "Escape left {:?}", doc.after(&before));
     Ok(())
+}
+
+/// A document that grants no synchronous lock when Enter commits the
+/// composition still gets it ended, by an edit session it grants later.
+fn enter_ends_the_composition_without_a_synchronous_lock(host: &Host) -> Result<()> {
+    let doc = &host.first;
+    let before = doc.text();
+    host.type_romaji("ka")?;
+    let result = (|| {
+        let (down, up) = key_lparams(VK_RETURN);
+        let enter = WPARAM(VK_RETURN.into());
+        unsafe {
+            ensure!(
+                host.keystrokes.TestKeyDown(enter, down)?.as_bool(),
+                "the IME did not handle Enter"
+            );
+            // refused when the IME ends the composition
+            store::refuse_sync_writes(&doc.store, 1);
+            let eaten = host.keystrokes.KeyDown(enter, down)?.as_bool();
+            if host.keystrokes.TestKeyUp(enter, up)?.as_bool() {
+                let _ = host.keystrokes.KeyUp(enter, up)?;
+            }
+            ensure!(eaten, "the IME did not eat Enter");
+        }
+        ensure!(
+            wait_until(ASYNC_DEADLINE, || Ok(doc.compositions()? == 0))?,
+            "the composition stayed open after the document refused a synchronous lock"
+        );
+        ensure!(
+            doc.after(&before) == "か",
+            "Enter without a synchronous lock left {:?}",
+            doc.after(&before)
+        );
+        Ok(())
+    })();
+    store::refuse_sync_writes(&doc.store, 0);
+    result
 }
 
 /// In Latin mode letters reach the application untouched.
@@ -717,7 +761,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let scenarios: [(&str, fn(&Host) -> Result<()>); 12] = [
+    let scenarios: [(&str, fn(&Host) -> Result<()>); 13] = [
         ("Kana mode", |host| host.press(VK_IME_ON, "VK_IME_ON")),
         ("last Backspace ends the composition", last_backspace_ends_the_composition),
         ("Escape cancels", escape_cancels),
@@ -728,6 +772,10 @@ fn main() -> ExitCode {
         ("typing after a conversion commits it", typing_after_a_conversion_commits_it),
         ("digits start a composition", digits_start_a_composition),
         ("Zenkaku/Hankaku commits and toggles the mode", zenkaku_hankaku_commits_and_toggles_the_mode),
+        (
+            "Enter ends the composition without a synchronous lock",
+            enter_ends_the_composition_without_a_synchronous_lock,
+        ),
         ("Latin mode passes letters through", latin_mode_passes_letters_through),
         ("focus change keeps the text in its document", focus_change_keeps_the_text_in_its_document),
     ];

@@ -67,6 +67,9 @@ struct State {
     lock: u32,
     /// an asynchronous request made while locked, granted when it is released
     queued: u32,
+    /// synchronous read/write requests still to refuse, as a document busy
+    /// with its own work does
+    refuse_sync_writes: u32,
 }
 
 #[implement(ITextStoreACP)]
@@ -90,6 +93,14 @@ pub fn contents(store: &ITextStoreACP) -> Contents {
     // SAFETY: only TextStore::create makes the stores this test uses
     let store: &TextStore = unsafe { store.as_impl() };
     store.state.borrow().contents.clone()
+}
+
+/// Makes `store` refuse the next `count` synchronous read/write lock
+/// requests with TS_E_SYNCHRONOUS; 0 grants them again.
+pub fn refuse_sync_writes(store: &ITextStoreACP, count: u32) {
+    // SAFETY: as in contents
+    let store: &TextStore = unsafe { store.as_impl() };
+    store.state.borrow_mut().refuse_sync_writes = count;
 }
 
 impl TextStore_Impl {
@@ -150,6 +161,13 @@ impl ITextStoreACP_Impl for TextStore_Impl {
 
     fn RequestLock(&self, dwlockflags: u32) -> Result<HRESULT> {
         let wanted = dwlockflags & !TS_LF_SYNC;
+        if dwlockflags & TS_LF_SYNC != 0 && wanted == TS_LF_READWRITE.0 {
+            let mut state = self.state.borrow_mut();
+            if state.refuse_sync_writes > 0 {
+                state.refuse_sync_writes -= 1;
+                return Ok(TS_E_SYNCHRONOUS);
+            }
+        }
         if self.state.borrow().lock != 0 {
             if dwlockflags & TS_LF_SYNC != 0 {
                 return Ok(TS_E_SYNCHRONOUS);

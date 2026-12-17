@@ -346,11 +346,13 @@ begin
     Exit;
   // The NSIS uninstaller is interactive unless run with /S; hidden, its
   // confirmation page would never be answered.
+  // Kept when the uninstall failed, so it can be run again.
   if not Exec(Uninstaller, '/S _?=' + AppDir, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Log(Format('Failed to start the settings app uninstaller: %s', [SysErrorMessage(ResultCode)]))
   else if ResultCode <> 0 then
-    Log(Format('Settings app uninstaller exited with code %d', [ResultCode]));
-  DeleteFile(Uninstaller);
+    Log(Format('Settings app uninstaller exited with code %d', [ResultCode]))
+  else
+    DeleteFile(Uninstaller);
 end;
 
 // Stops the startup task and the launcher/server/UI processes started from Dir

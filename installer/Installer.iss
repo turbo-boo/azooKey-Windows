@@ -384,12 +384,33 @@ begin
     SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
+const
+  UNINSTALL_KEY = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{80B746D4-D74D-4345-8F81-47E06BCAB515}_is1';
+
 function PreviousInstallDir(): String;
 begin
-  if not RegQueryStringValue(HKLM,
-    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{80B746D4-D74D-4345-8F81-47E06BCAB515}_is1',
-    'Inno Setup: App Path', Result) then
+  if not RegQueryStringValue(HKLM, UNINSTALL_KEY, 'Inno Setup: App Path', Result) then
     Result := '';
+end;
+
+// The previous install's uninstaller files in Dir, comma-separated: unins000
+// unless another Inno Setup application had installed into Dir first, when
+// it is unins001 and so on. Read from the registration, which the install
+// replaces, so before installing. Empty when it is not known.
+function LegacyUninstallerFiles(Dir: String): String;
+var
+  Uninstaller: String;
+  Name: String;
+begin
+  Result := '';
+  if not RegQueryStringValue(HKLM, UNINSTALL_KEY, 'UninstallString', Uninstaller) then
+    Exit;
+  Uninstaller := RemoveQuotes(Uninstaller);
+  if CompareText(RemoveBackslashUnlessRoot(ExtractFileDir(Uninstaller)),
+    RemoveBackslashUnlessRoot(Dir)) <> 0 then
+    Exit;
+  Name := ChangeFileExt(ExtractFileName(Uninstaller), '');
+  Result := Name + '.exe,' + Name + '.dat,' + Name + '.msg';
 end;
 
 procedure DeleteOrScheduleFile(Path: String);
@@ -399,7 +420,7 @@ begin
 end;
 
 const
-  LEGACY_FILES = 'azookey.dll,azookey32.dll,azookey_windows.dll,azookey-server.dll,azookey-server.exe,launcher.exe,ui.exe,zenz.gguf,launch.vbs,unins000.exe,unins000.dat,unins000.msg';
+  LEGACY_FILES = 'azookey.dll,azookey32.dll,azookey_windows.dll,azookey-server.dll,azookey-server.exe,launcher.exe,ui.exe,zenz.gguf,launch.vbs';
   LEGACY_DIRS = 'x86,llama_cpu,llama_cuda,llama_vulkan,Dictionary,EmojiDictionary';
 
 // Whether Dir is inside Program Files, where only administrators can create
@@ -433,7 +454,7 @@ end;
 // HKCU RunOnce, again with the user's rights. Nothing is done when the
 // original user's token is elevated (Setup started from an elevated process);
 // the files left behind are no longer registered or started.
-procedure RemoveUserWritableLegacyInstall(Dir: String; AllFiles: Boolean);
+procedure RemoveUserWritableLegacyInstall(Dir: String; Names: String; AllFiles: Boolean);
 var
   PsDir: String;
   Script: String;
@@ -445,7 +466,7 @@ begin
     '$p = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent()); ' +
     'if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 2 }; ' +
     '$d = ''' + PsDir + '''; ' +
-    '$files = @(' + PsStringArray(LEGACY_FILES) + ' | ForEach-Object { Join-Path $d $_ }); ';
+    '$files = @(' + PsStringArray(Names) + ' | ForEach-Object { Join-Path $d $_ }); ';
   if AllFiles then
     Script := Script +
       '$files += @(Get-ChildItem -LiteralPath $d -File -ErrorAction SilentlyContinue | ' +
@@ -487,20 +508,25 @@ end;
 // (Swift runtime DLLs, llama backends, dictionaries) runs only for the old
 // default %APPDATA%\Azookey, which belongs to Azookey alone; a custom directory
 // may contain other applications' files. %APPDATA%\Azookey also holds
-// settings.json and the learning memory, which are kept.
-procedure RemoveLegacyInstall(Dir: String);
+// settings.json and the learning memory, which are kept. UninstallerFiles
+// (see LegacyUninstallerFiles) are deleted too.
+procedure RemoveLegacyInstall(Dir: String; UninstallerFiles: String);
 var
+  Names: String;
   Files: TArrayOfString;
   I: Integer;
 begin
+  Names := LEGACY_FILES;
+  if UninstallerFiles <> '' then
+    Names := Names + ',' + UninstallerFiles;
   if not IsInProgramFiles(Dir) then
   begin
-    RemoveUserWritableLegacyInstall(Dir,
+    RemoveUserWritableLegacyInstall(Dir, Names,
       CompareText(Dir, ExpandConstant('{userappdata}\{#MyAppName}')) = 0);
     Exit;
   end;
 
-  Files := StringSplit(LEGACY_FILES, [','], stExcludeEmpty);
+  Files := StringSplit(Names, [','], stExcludeEmpty);
   for I := 0 to GetArrayLength(Files) - 1 do
     DeleteOrScheduleFile(Dir + '\' + Files[I]);
 end;
@@ -519,7 +545,7 @@ begin
   if (OldDir <> '') and (CompareText(OldDir, AppDir) <> 0) and DirExists(OldDir) then
   begin
     StopAzookeyProcesses(OldDir);
-    RemoveLegacyInstall(OldDir);
+    RemoveLegacyInstall(OldDir, LegacyUninstallerFiles(OldDir));
   end;
 end;
 

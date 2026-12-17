@@ -218,10 +218,9 @@ jobs:
         ./target/release/azookey-smoke.exe --start $dir
         if ($LASTEXITCODE -ne 0) { throw "smoke test failed" }
 
-    - name: Build the TSF test host
-      run: |
-        cargo build --locked --release -p tsf-test
-        cargo build --locked --release -p tsf-test --target i686-pc-windows-msvc
+    # `cargo make build --release` built the x64 host with the workspace.
+    - name: Build the x86 TSF test host
+      run: cargo build --locked --release -p tsf-test --target i686-pc-windows-msvc
 
     - name: Type through TSF with the built IME
       shell: pwsh

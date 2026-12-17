@@ -65,10 +65,10 @@ impl ITfLangBarItemButton_Impl for TextServiceFactory_Impl {
     fn OnClick(&self, _click: TfLBIClick, _pt: &POINT, _prcarea: *const RECT) -> Result<()> {
         // toggles the mode current when the switch runs
         self.switch_input_mode(|| {
-            Ok(match IMEState::get()?.input_mode {
+            Ok(Some(match IMEState::get()?.input_mode {
                 InputMode::Latin => InputMode::Kana,
                 InputMode::Kana => InputMode::Latin,
-            })
+            }))
         })
     }
 

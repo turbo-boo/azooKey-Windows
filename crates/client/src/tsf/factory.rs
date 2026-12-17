@@ -46,6 +46,9 @@ pub struct TextServiceFactory {
     // Nesting depth of the text service's own work (key handling, mode
     // switches, ...). Compartment changes seen meanwhile are its own doing.
     own_activity: Cell<u32>,
+    // A change of the open/close or conversion compartment waiting to be
+    // followed; whether the open/close state was among the changes.
+    pub compartment_change: Cell<Option<bool>>,
 }
 
 /// Marks the text service's own work while alive; see
@@ -99,6 +102,7 @@ impl TextServiceFactory {
             text_service: RefCell::new(TextService::default()),
             lang_bar_sink: RefCell::default(),
             own_activity: Cell::new(0),
+            compartment_change: Cell::new(None),
         };
 
         let this = ITfTextInputProcessor::from(factory);

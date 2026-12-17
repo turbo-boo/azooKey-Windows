@@ -229,7 +229,7 @@ thread_local! {
 /// Runs `work` on this thread once it is back in its message loop, from a
 /// one-shot thread timer. Locks held by other text services are only held
 /// while their calls run, so they are gone by then.
-fn defer(work: Box<dyn FnOnce()>) -> Result<()> {
+pub fn defer(work: Box<dyn FnOnce()>) -> Result<()> {
     let id = unsafe { SetTimer(None, 0, USER_TIMER_MINIMUM, Some(run_deferred)) };
     if id == 0 {
         return Err(windows::core::Error::from_win32().into());

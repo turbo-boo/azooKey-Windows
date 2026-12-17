@@ -1,13 +1,13 @@
 use crate::{
     engine::{client_action::ClientAction, composition::CompositionState, state::IMEState},
     tsf::{
-        edit_session::IfRefused,
+        edit_session::{defer, IfRefused},
         factory::{TextServiceFactory, TextServiceFactory_Impl},
     },
 };
 
 use windows::{
-    core::{Interface, GUID, VARIANT},
+    core::{AsImpl as _, Interface, GUID, VARIANT},
     Win32::UI::TextServices::{
         ITfCompartmentEventSink, ITfCompartmentEventSink_Impl, ITfCompartmentMgr, ITfSource,
         GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
@@ -16,7 +16,7 @@ use windows::{
     },
 };
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 #[derive(Default, Clone, PartialEq, Debug)]
 pub enum InputMode {
@@ -83,10 +83,12 @@ impl TextServiceFactory {
     /// toggle does, so TSF and the engine end it together.
     pub fn switch_input_mode(
         &self,
-        mode: impl FnOnce() -> Result<InputMode> + 'static,
+        mode: impl FnOnce() -> Result<Option<InputMode>> + 'static,
     ) -> Result<()> {
         self.run_outside_key_event(IfRefused::RunWithoutComposition, move |factory| {
-            let mode = mode()?;
+            let Some(mode) = mode()? else {
+                return Ok(());
+            };
             let composing = factory.borrow()?.borrow_composition()?.state != CompositionState::None;
             let mut actions = Vec::new();
             if composing {
@@ -139,25 +141,56 @@ impl ITfCompartmentEventSink_Impl for TextServiceFactory_Impl {
             return Ok(());
         }
 
-        let compartments = self.borrow()?.thread_mgr()?.cast::<ITfCompartmentMgr>()?;
-        let read = |guid: GUID| -> Result<i32> {
-            let value = unsafe { compartments.GetCompartment(&guid)?.GetValue()? };
-            // VT_EMPTY until someone sets it
-            Ok(i32::try_from(&value).unwrap_or(0))
-        };
-        let Some(mode) = InputMode::requested(
-            read(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)?,
-            read(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)?,
-            changed == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
-        ) else {
-            return Ok(());
-        };
-        if IMEState::get()?.input_mode == mode {
+        // Switching the mode publishes it in these compartments, and TSF
+        // refuses SetValue while it notifies about one (E_UNEXPECTED): the
+        // switch runs once this notification has returned. The compartments
+        // are read then, so the newest of the changes made until then wins.
+        let open_close_changed = changed == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE;
+        if let Some(pending) = self.compartment_change.get() {
+            self.compartment_change.set(Some(pending || open_close_changed));
             return Ok(());
         }
+        let this = self
+            .borrow()?
+            .this
+            .clone()
+            .context("the text service is not active")?;
+        self.compartment_change.set(Some(open_close_changed));
+        let deferred = defer(Box::new(move || {
+            let factory: &TextServiceFactory = unsafe { this.as_impl() };
+            if let Err(error) = factory.follow_compartments() {
+                tracing::warn!("Cannot follow the open/close state: {error:?}");
+            }
+        }));
+        if deferred.is_err() {
+            self.compartment_change.set(None);
+        }
+        deferred
+    }
+}
 
-        tracing::debug!("The open/close or conversion state asks for {mode:?}");
-        self.switch_input_mode(move || Ok(mode))
+impl TextServiceFactory {
+    /// Switches to the mode the open/close and conversion compartments ask
+    /// for, as they are when the switch runs.
+    fn follow_compartments(&self) -> Result<()> {
+        let Some(open_close_changed) = self.compartment_change.take() else {
+            return Ok(());
+        };
+        let compartments = self.borrow()?.thread_mgr()?.cast::<ITfCompartmentMgr>()?;
+        self.switch_input_mode(move || {
+            let read = |guid: GUID| -> Result<i32> {
+                let value = unsafe { compartments.GetCompartment(&guid)?.GetValue()? };
+                // VT_EMPTY until someone sets it
+                Ok(i32::try_from(&value).unwrap_or(0))
+            };
+            let requested = InputMode::requested(
+                read(GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)?,
+                read(GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)?,
+                open_close_changed,
+            );
+            let current = IMEState::get()?.input_mode.clone();
+            Ok(requested.filter(|mode| *mode != current))
+        })
     }
 }
 

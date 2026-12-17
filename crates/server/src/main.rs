@@ -335,6 +335,30 @@ fn refresh_runtime_config() {
     );
 }
 
+type SettingsStamp = Option<(std::time::SystemTime, u64)>;
+/// The settings file as it was when the settings were last loaded.
+static SETTINGS_STAMP: Mutex<SettingsStamp> = Mutex::new(None);
+
+/// Loads the settings into the server and the converter. The stamp is taken
+/// first, so a save that lands during the load is seen by the next check.
+fn load_settings() {
+    let stamp = AppConfig::file_stamp();
+    refresh_runtime_config();
+    unsafe { LoadConfig() };
+    *lock_ignoring_poison(&SETTINGS_STAMP) = stamp;
+}
+
+/// Loads the settings again when the file changed since they were loaded.
+/// The settings app asks only the server of its own session to reload
+/// (UpdateConfig); the servers of the user's other sessions see the change
+/// here, when a composition starts.
+fn reload_settings_if_changed() {
+    let stamp = AppConfig::file_stamp();
+    if stamp.is_some() && *lock_ignoring_poison(&SETTINGS_STAMP) != stamp {
+        load_settings();
+    }
+}
+
 fn composing_text_response(raw: RawComposingText, edit: CompositionEdit) -> ComposingText {
     let live_conversion = LIVE_CONVERSION_ENABLED.load(Ordering::Relaxed);
     let shown = presentation(edit, live_conversion, &raw.text);
@@ -511,6 +535,7 @@ impl AzookeyService for MyAzookeyService {
         claim_composition(&request)?;
         clear_text();
         reload_learning_if_changed();
+        reload_settings_if_changed();
         Ok(Response::new(ClearTextResponse {}))
     }
 
@@ -572,8 +597,7 @@ impl AzookeyService for MyAzookeyService {
         request: Request<shared::proto::UpdateConfigRequest>,
     ) -> Result<Response<shared::proto::UpdateConfigResponse>, Status> {
         require_medium_integrity(&request)?;
-        refresh_runtime_config();
-        unsafe { LoadConfig() };
+        load_settings();
         Ok(Response::new(shared::proto::UpdateConfigResponse {}))
     }
 
@@ -654,8 +678,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // get executable directory
     let current_exe = std::env::current_exe()?;
     let parent_dir = current_exe.parent().unwrap();
+    let settings_stamp = AppConfig::file_stamp();
     initialize(parent_dir.to_str().unwrap());
     refresh_runtime_config();
+    // Initialize loaded the converter's settings
+    *lock_ignoring_poison(&SETTINGS_STAMP) = settings_stamp;
 
     let service = MyAzookeyService::default();
 

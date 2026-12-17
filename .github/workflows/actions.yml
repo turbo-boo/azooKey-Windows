@@ -124,6 +124,11 @@ jobs:
 
     - name: Cache Rust
       uses: Swatinem/rust-cache@v2
+      with:
+        # the coverage step builds with instrumentation into its own directory
+        workspaces: |
+          . -> target
+          . -> coverage-target
 
     - name: Install Swift
       uses: compnerd/gha-setup-swift@main
@@ -265,12 +270,14 @@ jobs:
         rustup component add llvm-tools-preview
         # Its own target directory: the instrumented build must not mix
         # with the release binaries, which have no coverage data.
-        $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP "coverage-target"
+        $env:CARGO_TARGET_DIR = Join-Path (Get-Location) "coverage-target"
         cargo llvm-cov show-env --pwsh | Out-String | Invoke-Expression
         cargo llvm-cov clean --workspace
         New-Item -ItemType Directory -Force coverage | Out-Null
         try {
-          foreach ($tests in @(@("-p", "shared"), @("-p", "azookey-server", "--lib"), @("-p", "ui"), @("-p", "azookey-windows", "--lib"), @("-p", "launcher"))) {
+          # few invocations: each builds the dependencies with the features
+          # of the packages it tests
+          foreach ($tests in @(@("-p", "shared", "-p", "azookey-server", "-p", "azookey-windows", "--lib"), @("-p", "ui", "-p", "launcher", "--bins"))) {
             cargo test --locked @tests
             if ($LASTEXITCODE -ne 0) { throw "cargo test $tests failed" }
           }

@@ -124,6 +124,9 @@ message CommitPredictionResponse {
 message ClearPostCompositionPredictionsRequest {}
 message ClearPostCompositionPredictionsResponse {}
 
+message PingRequest {}
+message PingResponse {}
+
 
 // Service definition for text editing operations.
 //
@@ -132,9 +135,10 @@ message ClearPostCompositionPredictionsResponse {}
 // SetContext, CommitCandidate and the post-composition prediction RPCs act
 // on the composition of the calling connection: when another connection
 // made the last of these calls, the converter starts over first (new
-// composition_id, no predictions, no context). UpdateConfig and
-// ResetLearning fail with PERMISSION_DENIED for callers below medium
-// integrity (sandboxed processes).
+// composition_id, no predictions, no context). Ping only answers, so a
+// client can check that the server responds without touching anyone's
+// composition. UpdateConfig and ResetLearning fail with PERMISSION_DENIED
+// for callers below medium integrity (sandboxed processes).
 service AzookeyService {
   rpc AppendText (AppendTextRequest) returns (AppendTextResponse);
   rpc RemoveText (RemoveTextRequest) returns (RemoveTextResponse);
@@ -151,4 +155,5 @@ service AzookeyService {
   rpc GetPostCompositionPredictions (GetPostCompositionPredictionsRequest) returns (GetPostCompositionPredictionsResponse);
   rpc CommitPrediction (CommitPredictionRequest) returns (CommitPredictionResponse);
   rpc ClearPostCompositionPredictions (ClearPostCompositionPredictionsRequest) returns (ClearPostCompositionPredictionsResponse);
+  rpc Ping (PingRequest) returns (PingResponse);
 }

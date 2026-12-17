@@ -9,8 +9,8 @@ use shared::proto::{
     ClearPostCompositionPredictionsRequest, ClearPostCompositionPredictionsResponse,
     CommitPredictionRequest, CommitPredictionResponse, GetPostCompositionPredictionsRequest,
     GetPostCompositionPredictionsResponse, MagicConvertRequest, MagicConvertResponse,
-    MoveCursorRequest, MoveCursorResponse, PredictionSuggestion, RemoveTextRequest,
-    RemoveTextResponse, RequestConversionRequest, RequestConversionResponse,
+    MoveCursorRequest, MoveCursorResponse, PingRequest, PingResponse, PredictionSuggestion,
+    RemoveTextRequest, RemoveTextResponse, RequestConversionRequest, RequestConversionResponse,
     ShrinkTextRequest, ShrinkTextResponse, Suggestion,
 };
 use shared::{parse_magic_candidates, validate_magic_endpoint_parts, AppConfig};
@@ -657,6 +657,10 @@ impl AzookeyService for MyAzookeyService {
         Ok(Response::new(CommitPredictionResponse {
             suggestions: commit_prediction(request.into_inner().prediction_id),
         }))
+    }
+
+    async fn ping(&self, _: Request<PingRequest>) -> Result<Response<PingResponse>, Status> {
+        Ok(Response::new(PingResponse {}))
     }
 
     async fn clear_post_composition_predictions(

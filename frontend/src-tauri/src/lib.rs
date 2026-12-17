@@ -7,20 +7,16 @@ use shared::{
     export_user_dictionary_tsv, export_user_dictionary_tsv_utf16le, normalize_dictionary_entries,
     parse_user_dictionary, validate_tuner_directory, AppConfig, UserDictionaryEntry,
 };
-use std::{fs::File, path::PathBuf};
-use tauri::{AppHandle, Manager};
+use std::{
+    fs::File,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
+};
+use tauri::{AppHandle, Emitter, Manager};
 
 #[tauri::command]
 fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
-/// The result of a command that saved the settings.
-#[derive(Serialize)]
-struct Saved<T> {
-    value: T,
-    /// Why the running converter server may still use the previous settings.
-    warning: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -58,12 +54,15 @@ fn load_settings() -> Result<AppConfig, String> {
     })
 }
 
-/// Applies `change` to the current settings file, saves it and tells the
-/// converter server to reload it.
+/// Applies `change` to the current settings file and saves it. The change
+/// is done once it is in the file; the converter server is told to reload it
+/// afterwards (see notify_server_later), so a slow server does not hold back
+/// the next change.
 async fn modify_settings<T: Send + 'static>(
     app: AppHandle,
     change: impl FnOnce(&mut AppConfig) -> Result<T, String> + Send + 'static,
-) -> Result<Saved<T>, String> {
+) -> Result<T, String> {
+    let handle = app.clone();
     let value = tauri::async_runtime::spawn_blocking(move || {
         let _lock = lock_settings(&app)?;
         let mut config = load_settings()?;
@@ -76,11 +75,37 @@ async fn modify_settings<T: Send + 'static>(
     .await
     .map_err(|error| error.to_string())??;
 
-    let warning = notify_server()
-        .await
-        .err()
-        .map(|error| format!("設定は保存しましたが、変換サーバーへ反映できませんでした: {error}"));
-    Ok(Saved { value, warning })
+    notify_server_later(handle);
+    Ok(value)
+}
+
+/// Asks the converter server to reload the settings, in the background.
+/// Requests made while one runs are merged into one more request; a failure
+/// is shown as the "settings-warning" event.
+fn notify_server_later(app: AppHandle) {
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+
+    PENDING.store(true, Ordering::SeqCst);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        loop {
+            while PENDING.swap(false, Ordering::SeqCst) {
+                if let Err(error) = notify_server().await {
+                    let warning =
+                        format!("設定は保存しましたが、変換サーバーへ反映できませんでした: {error}");
+                    let _ = app.emit("settings-warning", warning);
+                }
+            }
+            RUNNING.store(false, Ordering::SeqCst);
+            // a request made after the last check that saw this one running
+            if !PENDING.load(Ordering::SeqCst) || RUNNING.swap(true, Ordering::SeqCst) {
+                break;
+            }
+        }
+    });
 }
 
 /// Asks the converter server to reload the settings file.
@@ -128,7 +153,7 @@ async fn get_config() -> Result<AppConfig, String> {
 /// Changes only the settings named in `patch` (a JSON merge patch) and
 /// returns all saved settings.
 #[tauri::command]
-async fn update_config(app: AppHandle, patch: Value) -> Result<Saved<AppConfig>, String> {
+async fn update_config(app: AppHandle, patch: Value) -> Result<AppConfig, String> {
     modify_settings(app, move |config| {
         let mut value = serde_json::to_value(&*config).map_err(|error| error.to_string())?;
         merge_patch(&mut value, patch);
@@ -143,7 +168,7 @@ async fn update_config(app: AppHandle, patch: Value) -> Result<Saved<AppConfig>,
 async fn add_dictionary_entries(
     app: AppHandle,
     entries: Vec<UserDictionaryEntry>,
-) -> Result<Saved<DictionaryChange>, String> {
+) -> Result<DictionaryChange, String> {
     modify_settings(app, move |config| {
         let current = normalize_dictionary_entries(std::mem::take(&mut config.dictionary.entries));
         let before = current.len();
@@ -161,7 +186,7 @@ async fn add_dictionary_entries(
 async fn remove_dictionary_entry(
     app: AppHandle,
     entry: UserDictionaryEntry,
-) -> Result<Saved<Vec<UserDictionaryEntry>>, String> {
+) -> Result<Vec<UserDictionaryEntry>, String> {
     modify_settings(app, move |config| {
         config
             .dictionary

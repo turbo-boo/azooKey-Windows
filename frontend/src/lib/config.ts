@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 
 export type UserDictionaryEntry = {
@@ -6,25 +7,20 @@ export type UserDictionaryEntry = {
     word: string;
 };
 
-type Saved<T> = {
-    value: T;
-    warning: string | null;
-};
+// The converter server is told about a change after it was saved; when that
+// fails, the backend says so here.
+void listen<string>("settings-warning", (event) => toast(event.payload));
 
 let pending: Promise<unknown> = Promise.resolve();
 
 // Changes are sent one at a time, in the order they were made, so that a
 // change that reaches the backend late cannot overwrite a later one (for
-// example while typing into a field that is saved on every keystroke).
+// example while typing into a field that is saved on every keystroke). A
+// change is done once it is written to the file.
 const save = <T>(command: string, args: Record<string, unknown>): Promise<T> => {
-    const result = pending.then(() => invoke<Saved<T>>(command, args));
+    const result = pending.then(() => invoke<T>(command, args));
     pending = result.catch(() => undefined);
-    return result.then(({ value, warning }) => {
-        if (warning) {
-            toast(warning);
-        }
-        return value;
-    });
+    return result;
 };
 
 /** The settings as they are in the settings file now. */

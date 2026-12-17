@@ -1,4 +1,5 @@
 import { BookOpen, Bot, Palette, Settings, Megaphone } from "lucide-react"
+import { Link, useLocation } from "react-router"
 
 import {
     Sidebar,
@@ -46,7 +47,9 @@ const footer = [
 ]
 
 export function AppSidebar() {
-    let currentPath = window.location.pathname;
+    // Links change the page without reloading it, so changes still being
+    // saved are not dropped with the page.
+    const currentPath = useLocation().pathname;
 
     return (
         <Sidebar>
@@ -58,10 +61,10 @@ export function AppSidebar() {
                             {contents.map((item) => (
                                 <SidebarMenuItem key={item.title} className={currentPath == item.url ? "[&>*]:bg-sidebar-accent" : ""}>
                                     <SidebarMenuButton asChild>
-                                        <a href={item.url}>
+                                        <Link to={item.url}>
                                             <item.icon />
                                             <span>{item.title}</span>
-                                        </a>
+                                        </Link>
                                     </SidebarMenuButton>
                                 </SidebarMenuItem>
                             ))}
@@ -76,10 +79,10 @@ export function AppSidebar() {
                             {footer.map((item) => (
                                 <SidebarMenuItem key={item.title} className={currentPath == item.url ? "[&>*]:bg-sidebar-accent" : ""}>
                                     <SidebarMenuButton asChild>
-                                        <a href={item.url}>
+                                        <Link to={item.url}>
                                             <item.icon />
                                             <span>{item.title}</span>
-                                        </a>
+                                        </Link>
                                     </SidebarMenuButton>
                                 </SidebarMenuItem>
                             ))}

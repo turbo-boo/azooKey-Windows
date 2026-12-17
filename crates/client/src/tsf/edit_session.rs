@@ -560,16 +560,16 @@ impl TextServiceFactory {
         let (tid, composition, display_attribute) = self.session_state()?;
 
         if let Some(composition) = composition {
+            let context = composition_context(&composition)?;
             edit_session(
                 tid,
-                composition_context(&composition)?,
+                context.clone(),
                 Rc::new({
                     // TSF positions count UTF-16 code units
                     let text_len = text.encode_utf16().count() as i32;
 
                     // unpadded is all you need!
                     let text = format!("{text}{subtext}").as_str().to_wide_16_unpadded();
-                    let context = composition_context(&composition)?;
 
                     move |cookie| unsafe {
                         let range = composition.GetRange()?;
@@ -614,14 +614,14 @@ impl TextServiceFactory {
         let (tid, composition, display_attribute) = self.session_state()?;
 
         if let Some(composition) = composition {
+            let context = composition_context(&composition)?;
             edit_session(
                 tid,
-                composition_context(&composition)?,
+                context.clone(),
                 Rc::new({
                     // TSF positions count UTF-16 code units
                     let text_len = text.encode_utf16().count() as i32;
                     let subtext = subtext.to_wide_16_unpadded();
-                    let context = composition_context(&composition)?;
 
                     move |cookie| unsafe {
                         // first, shift the start of the composition

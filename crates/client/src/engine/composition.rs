@@ -540,7 +540,7 @@ impl TextServiceFactory {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Result<Option<(Vec<ClientAction>, CompositionState)>> {
-        if context.is_none() {
+        let Some(context) = context else {
             return Ok(None);
         };
         let _budget = converter_budget();
@@ -554,6 +554,21 @@ impl TextServiceFactory {
             return Ok(commit.then(|| (vec![ClientAction::EndComposition], CompositionState::None)));
         }
 
+        // handle_key ends a composition of another document before it
+        // handles the key, so classify the key as if none was active
+        let elsewhere = self.composition_in_other_document(context)?;
+        self.classify_key(wparam, lparam, elsewhere)
+    }
+
+    /// The actions for a key and the state they lead to, or None to let the
+    /// key reach the application. `elsewhere`: the composition belongs to
+    /// another document and does not count.
+    fn classify_key(
+        &self,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        elsewhere: bool,
+    ) -> Result<Option<(Vec<ClientAction>, CompositionState)>> {
         let ctrl_pressed = is_ctrl_pressed();
         let ctrl_space = ctrl_pressed && wparam.0 == 0x20;
         let alt_pressed = VK_MENU.is_pressed() || VK_LMENU.is_pressed() || VK_RMENU.is_pressed();
@@ -576,20 +591,22 @@ impl TextServiceFactory {
             return Ok(None);
         }
 
-        #[allow(clippy::let_and_return)]
-        let (mut composition, mode) = {
+        // only what decides the key is read, nothing is copied
+        let (state, suffix_empty, conversion_action) = {
             let text_service = self.borrow()?;
-            let composition = text_service.borrow_composition()?.clone();
-            let mode = IMEState::get()?.input_mode.clone();
-            (composition, mode)
-        };
-        // handle_key ends a composition of another document before it
-        // handles the key, so classify the key as if none was active
-        if let Some(context) = context {
-            if self.composition_in_other_document(context)? {
-                composition.reset();
+            let composition = text_service.borrow_composition()?;
+            if elsewhere {
+                let none = Candidates::default();
+                (CompositionState::None, true, conversion_key_action(&none))
+            } else {
+                (
+                    composition.state.clone(),
+                    composition.suffix.is_empty(),
+                    conversion_key_action(&composition.candidates),
+                )
             }
-        }
+        };
+        let mode = IMEState::get()?.input_mode.clone();
 
         let action = if ctrl_space || alt_backquote {
             UserAction::ToggleInputMode
@@ -603,7 +620,7 @@ impl TextServiceFactory {
             _ => None,
         };
         if let Some(target_mode) = explicit_input_mode {
-            let actions = match composition.state {
+            let actions = match state {
                 CompositionState::None => vec![ClientAction::SetIMEMode(target_mode)],
                 CompositionState::Selecting => vec![
                     ClientAction::DismissPredictions,
@@ -617,7 +634,7 @@ impl TextServiceFactory {
             return Ok(Some((actions, CompositionState::None)));
         }
 
-        let (transition, actions) = match composition.state {
+        let (transition, actions) = match state {
             CompositionState::None => match action {
                 UserAction::Input(text) if mode == InputMode::Kana => (
                     CompositionState::Composing,
@@ -658,7 +675,7 @@ impl TextServiceFactory {
                     vec![ClientAction::RemoveText],
                 ),
                 UserAction::Enter => {
-                    if composition.suffix.is_empty() {
+                    if suffix_empty {
                         (CompositionState::None, vec![ClientAction::CommitComposition])
                     } else {
                         (
@@ -686,10 +703,7 @@ impl TextServiceFactory {
                     // selected, so Down moves to the second one in that list,
                     // as Up already moves within it. Without a list to move
                     // in, Down converts like Space.
-                    Navigation::Down => (
-                        CompositionState::Previewing,
-                        vec![conversion_key_action(&composition.candidates)],
-                    ),
+                    Navigation::Down => (CompositionState::Previewing, vec![conversion_action]),
                 },
                 UserAction::ToggleInputMode => (
                     CompositionState::None,
@@ -755,7 +769,7 @@ impl TextServiceFactory {
                     vec![ClientAction::RemoveText],
                 ),
                 UserAction::Enter => {
-                    if composition.suffix.is_empty() {
+                    if suffix_empty {
                         (CompositionState::None, vec![ClientAction::CommitComposition])
                     } else {
                         (
@@ -790,10 +804,9 @@ impl TextServiceFactory {
                         ClientAction::SetIMEMode(InputMode::Latin),
                     ],
                 ),
-                UserAction::Space | UserAction::Tab => (
-                    CompositionState::Previewing,
-                    vec![conversion_key_action(&composition.candidates)],
-                ),
+                UserAction::Space | UserAction::Tab => {
+                    (CompositionState::Previewing, vec![conversion_action])
+                }
                 UserAction::Function(key) => match key {
                     Function::Five => (
                         CompositionState::Previewing,
@@ -905,7 +918,8 @@ impl TextServiceFactory {
             return Ok(false);
         }
 
-        if let Some((actions, transition)) = self.process_key(context, wparam, lparam)? {
+        // the document and the server were checked above
+        if let Some((actions, transition)) = self.classify_key(wparam, lparam, false)? {
             consume_translation(wparam, lparam);
             self.handle_action(&actions, transition)?;
         } else {
@@ -1065,21 +1079,21 @@ impl TextServiceFactory {
         transition: CompositionState,
     ) -> Result<()> {
         let _budget = converter_budget();
-        #[allow(clippy::let_and_return)]
-        let (composition, mode) = {
+        // one copy, whose fields are moved into the working state below
+        let (mut composition, mode) = {
             let text_service = self.borrow()?;
             let composition = text_service.borrow_composition()?.clone();
             let mode = IMEState::get()?.input_mode.clone();
             (composition, mode)
         };
 
-        let mut preview = composition.preview.clone();
-        let mut suffix = composition.suffix.clone();
-        let mut raw_input = composition.raw_input.clone();
+        let mut preview = std::mem::take(&mut composition.preview);
+        let mut suffix = std::mem::take(&mut composition.suffix);
+        let mut raw_input = std::mem::take(&mut composition.raw_input);
         let mut composition_id = composition.composition_id;
-        let mut raw_hiragana = composition.raw_hiragana.clone();
-        let mut corresponding_count = composition.corresponding_count.clone();
-        let mut candidates = composition.candidates.clone();
+        let mut raw_hiragana = std::mem::take(&mut composition.raw_hiragana);
+        let mut corresponding_count = composition.corresponding_count;
+        let mut candidates = std::mem::take(&mut composition.candidates);
         let mut should_learn_candidate = composition.should_learn_candidate;
         let mut selection_index = composition.selection_index;
         let mut magic_request = pending_magic_request(&composition.magic_request, actions);
@@ -1496,17 +1510,8 @@ impl TextServiceFactory {
                         should_learn_candidate = false;
                     }
                     ClientAction::SetSelection(selection) => {
-                        let candidates = {
-                            let text_service = self.borrow()?;
-                            let composition = text_service.borrow_composition()?.clone();
-                            let candidates = composition.candidates.clone();
-                            candidates
-                        };
-
-                        let texts = candidates.texts.clone();
-
                         let Some(next_index) =
-                            next_selection_index(texts.len(), selection_index, selection)
+                            next_selection_index(candidates.texts.len(), selection_index, selection)
                         else {
                             selection_index = 0;
                             should_learn_candidate = false;
@@ -1517,7 +1522,7 @@ impl TextServiceFactory {
 
                         // the whole list: the window may have been hidden or
                         // shown by another application since
-                        window::show_candidates(texts, selection_index);
+                        window::show_candidates(candidates.texts.clone(), selection_index);
                         if composition.state != CompositionState::Selecting {
                             let Some((text, sub_text, count)) =
                                 candidate_parts(&candidates, selection_index)
@@ -1647,15 +1652,15 @@ impl TextServiceFactory {
             return Err(error);
         }
 
-        composition.preview = preview.clone();
+        composition.preview = preview;
         composition.state = transition;
         composition.selection_index = selection_index;
-        composition.raw_input = raw_input.clone();
+        composition.raw_input = raw_input;
         composition.composition_id = composition_id;
-        composition.raw_hiragana = raw_hiragana.clone();
+        composition.raw_hiragana = raw_hiragana;
         composition.candidates = candidates;
         composition.should_learn_candidate = should_learn_candidate;
-        composition.suffix = suffix.clone();
+        composition.suffix = suffix;
         composition.corresponding_count = corresponding_count;
         composition.magic_request = magic_request;
 

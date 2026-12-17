@@ -126,14 +126,10 @@ final class ZenzContext {
         return ZenzContext(model: model, context: context, vocab: vocab)
     }
 
-    func reset_context() throws {
-        llama_free(self.context)
-        let context = llama_init_from_model(self.model, Self.ctx_params)
-        guard let context else {
-            debug("Could not load context!")
-            throw ZenzError.couldNotLoadContext
-        }
-        self.context = context
+    /// Forgets what was evaluated. The context itself is kept: recreating it
+    /// is slow, and get_logits clears the KV cache before every evaluation.
+    func reset_context() {
+        llama_kv_cache_seq_rm(self.context, -1, -1, -1)
     }
 
     private func get_logits(tokens: [llama_token], logits_start_index: Int = 0) -> UnsafeMutablePointer<Float>? {

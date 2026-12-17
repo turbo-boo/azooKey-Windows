@@ -26,7 +26,7 @@ import EfficientNGram
     }
 
     package func endSession() {
-        try? self.zenzContext?.reset_context()
+        self.zenzContext?.reset_context()
     }
 
     func candidateEvaluate(

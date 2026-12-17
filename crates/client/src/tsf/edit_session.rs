@@ -9,8 +9,8 @@ use windows::{
                 ITfEditSession, ITfEditSession_Impl, ITfInsertAtSelection, ITfRange,
                 GUID_PROP_ATTRIBUTE, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START,
                 TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC, TF_E_DISCONNECTED,
-                TF_E_LOCKED, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE, TF_ST_CORRECTION,
-                TF_S_ASYNC, TS_E_READONLY,
+                TF_E_LOCKED, TF_E_SYNCHRONOUS, TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
+                TF_ST_CORRECTION, TF_S_ASYNC, TS_E_READONLY,
             },
             WindowsAndMessaging::{GetAncestor, KillTimer, SetTimer, GA_ROOT, USER_TIMER_MINIMUM},
         },
@@ -496,11 +496,17 @@ impl TextServiceFactory {
 
         if let Some(composition) = composition {
             let context = composition_context(&composition)?;
-            edit_session(
-                tid,
-                context.clone(),
-                end_composition_session(composition, context),
-            )?;
+            let session = end_composition_session(composition, context.clone());
+            match edit_session(tid, context.clone(), session.clone()) {
+                // The document grants no synchronous lock now. The engine has
+                // already let go of the composition, so end it in the document
+                // when TSF can lock it, or it would stay open there.
+                Err(error) if hresult(&error) == Some(TF_E_SYNCHRONOUS) => {
+                    let flags = TF_ES_ASYNCDONTCARE | TF_ES_READWRITE;
+                    run_edit_session(tid, context, session, flags)?;
+                }
+                result => result?,
+            }
         } else {
             tracing::warn!("Composition is not started");
         }

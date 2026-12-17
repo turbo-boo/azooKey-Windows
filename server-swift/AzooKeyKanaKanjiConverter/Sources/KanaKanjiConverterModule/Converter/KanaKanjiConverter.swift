@@ -35,12 +35,16 @@ import EfficientNGram
     /// リセットする関数
     public func stopComposition() {
         self.zenz?.endSession()
-        self.zenzaiPersonalization = nil
         self.zenzaiCache = nil
         self.previousInputData = nil
         self.nodes = []
         self.completedData = nil
         self.lastData = nil
+    }
+
+    /// 個人化モデルを次の変換時にファイルから読み込み直す
+    public func reloadPersonalizationModel() {
+        self.zenzaiPersonalization = nil
     }
 
     private func getZenzaiPersonalization(mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode?) -> (mode: ConvertRequestOptions.ZenzaiMode.PersonalizationMode, base: EfficientNGram, personal: EfficientNGram)? {

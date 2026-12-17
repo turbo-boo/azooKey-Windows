@@ -206,6 +206,8 @@ func candidateDisplayText(_ candidate: Candidate) -> String {
                 // The converter reuses the lattice of an unchanged input,
                 // which was looked up in the previous dictionary.
                 converter.stopComposition()
+                // the model files may have been replaced in the same directory
+                converter.reloadPersonalizationModel()
                 // Learning (CommitCandidate, FlushLearning) follows the
                 // options the converter last received with a conversion
                 // request; hand over the new learning mode right away.

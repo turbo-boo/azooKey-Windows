@@ -218,29 +218,44 @@ async fn reset_learning() -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-fn import_dictionary_file(path: String) -> Result<Vec<UserDictionaryEntry>, String> {
-    let path = PathBuf::from(path);
-    let bytes = std::fs::read(&path)
-        .map_err(|error| format!("辞書ファイルを読み込めませんでした: {error}"))?;
-    let source = decode_dictionary_bytes(&bytes)?;
-    parse_user_dictionary(&source, dictionary_extension(&path))
+/// Runs `work`, which reads or writes files, on a blocking thread.
+async fn off_main_thread<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-fn export_dictionary_file(path: String) -> Result<(), String> {
-    let path = PathBuf::from(path);
-    let config = load_settings()?;
-    let extension = dictionary_extension(&path)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let output: Vec<u8> = match extension.as_str() {
-        "json" => export_user_dictionary_json(&config.dictionary.entries)?.into_bytes(),
-        "txt" => export_user_dictionary_tsv_utf16le(&config.dictionary.entries),
-        _ => export_user_dictionary_tsv(&config.dictionary.entries).into_bytes(),
-    };
-    std::fs::write(&path, output)
-        .map_err(|error| format!("辞書ファイルを書き込めませんでした: {error}"))
+async fn import_dictionary_file(path: String) -> Result<Vec<UserDictionaryEntry>, String> {
+    off_main_thread(move || {
+        let path = PathBuf::from(path);
+        let bytes = std::fs::read(&path)
+            .map_err(|error| format!("辞書ファイルを読み込めませんでした: {error}"))?;
+        let source = decode_dictionary_bytes(&bytes)?;
+        parse_user_dictionary(&source, dictionary_extension(&path))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_dictionary_file(path: String) -> Result<(), String> {
+    off_main_thread(move || {
+        let path = PathBuf::from(path);
+        let config = load_settings()?;
+        let extension = dictionary_extension(&path)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let output: Vec<u8> = match extension.as_str() {
+            "json" => export_user_dictionary_json(&config.dictionary.entries)?.into_bytes(),
+            "txt" => export_user_dictionary_tsv_utf16le(&config.dictionary.entries),
+            _ => export_user_dictionary_tsv(&config.dictionary.entries).into_bytes(),
+        };
+        std::fs::write(&path, output)
+            .map_err(|error| format!("辞書ファイルを書き込めませんでした: {error}"))
+    })
+    .await
 }
 
 #[tauri::command]

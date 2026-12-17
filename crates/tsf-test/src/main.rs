@@ -90,6 +90,24 @@ fn pump(duration: Duration) {
     }
 }
 
+/// Lets the text service's queued work (edit sessions, thread timers) run
+/// until `done` holds, for at most `within`; whether it came to hold.
+fn wait_until(within: Duration, mut done: impl FnMut() -> Result<bool>) -> Result<bool> {
+    let deadline = Instant::now() + within;
+    loop {
+        if done()? {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        pump(Duration::from_millis(20));
+    }
+}
+
+/// How long asynchronous work may take before a check fails.
+const ASYNC_DEADLINE: Duration = Duration::from_secs(5);
+
 extern "system" fn window_proc(window: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(window, msg, wparam, lparam) }
 }
@@ -129,8 +147,10 @@ fn create_focused_window() -> Result<HWND> {
             "the test window could not become the foreground window"
         );
         SetFocus(window)?;
-        pump(Duration::from_millis(200));
-        ensure!(GetFocus() == window, "the test window did not get the keyboard focus");
+        ensure!(
+            wait_until(ASYNC_DEADLINE, || Ok(GetFocus() == window))?,
+            "the test window did not get the keyboard focus"
+        );
         Ok(window)
     }
 }
@@ -504,13 +524,13 @@ fn switching_the_input_method_keeps_the_composition_text(host: &Host) -> Result<
             )
             .context("switching back to the previous input method")?;
     }
-    pump(Duration::from_millis(200));
+    let switched = || Ok(unsafe { host.keystrokes.GetForeground()? } != CLSID_AZOOKEY);
     ensure!(
-        unsafe { host.keystrokes.GetForeground()? } != CLSID_AZOOKEY,
+        wait_until(ASYNC_DEADLINE, switched)?,
         "azooKey is still the foreground text service after the switch"
     );
     ensure!(
-        doc.compositions()? == 0,
+        wait_until(ASYNC_DEADLINE, || Ok(doc.compositions()? == 0))?,
         "switching the input method left the composition open"
     );
     ensure!(
@@ -635,12 +655,14 @@ fn start(expected: Option<&Path>) -> Result<Host> {
                 TF_IPPMF_FORPROCESS | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE,
             )
             .context("activating the azooKey profile")?;
-        pump(Duration::from_millis(200));
 
         let mut active = TF_INPUTPROCESSORPROFILE::default();
-        profiles.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active)?;
+        let activated = wait_until(ASYNC_DEADLINE, || {
+            profiles.GetActiveProfile(&GUID_TFCAT_TIP_KEYBOARD, &mut active)?;
+            Ok(active.clsid == CLSID_AZOOKEY)
+        })?;
         ensure!(
-            active.clsid == CLSID_AZOOKEY,
+            activated,
             "the active keyboard text service is {:?}, not azooKey",
             active.clsid
         );

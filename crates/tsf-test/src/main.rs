@@ -634,7 +634,11 @@ fn start(expected: Option<&Path>) -> Result<Host> {
         let client = thread.Activate()?;
         let first = Document::create(&thread, client, window)?;
         let second = Document::create(&thread, client, window)?;
-        thread.SetFocus(&first.manager)?;
+        // azooKey is activated while the focused document has no context,
+        // as when the focus is on something that takes no text; the keys
+        // must still reach it once a document with text gets the focus.
+        let empty = thread.CreateDocumentMgr()?;
+        thread.SetFocus(&empty)?;
 
         let profiles: ITfInputProcessorProfileMgr =
             CoCreateInstance(&CLSID_TF_InputProcessorProfiles, None, CLSCTX_INPROC_SERVER)?;
@@ -667,6 +671,8 @@ fn start(expected: Option<&Path>) -> Result<Host> {
             "the active keyboard text service is {:?}, not azooKey",
             active.clsid
         );
+        thread.SetFocus(&first.manager)?;
+        pump(Duration::from_millis(50));
         let keystrokes: ITfKeystrokeMgr = thread.cast()?;
         ensure!(
             keystrokes.GetForeground()? == CLSID_AZOOKEY,

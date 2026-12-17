@@ -165,10 +165,14 @@ impl Document {
     }
 
     /// The text after `before`, which the document showed when the
-    /// composition started.
+    /// composition started. When the document no longer starts with it (an
+    /// edit replaced earlier text), the result matches no expected text.
     fn after(&self, before: &str) -> String {
         let text = self.text();
-        text.strip_prefix(before).unwrap_or(&text).to_string()
+        match text.strip_prefix(before) {
+            Some(after) => after.to_string(),
+            None => format!("<{text:?}, which lost the earlier {before:?}>"),
+        }
     }
 
     fn compositions(&self) -> Result<usize> {

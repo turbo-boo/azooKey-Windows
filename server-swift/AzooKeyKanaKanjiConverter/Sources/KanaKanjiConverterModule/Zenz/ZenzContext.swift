@@ -76,8 +76,6 @@ final class ZenzContext {
     private var vocab: OpaquePointer
     private var prevInput: [llama_token] = []
 
-    private let n_len: Int32 = 512
-
     init(model: OpaquePointer, context: OpaquePointer, vocab: OpaquePointer) {
         self.model = model
         self.context = context
@@ -138,12 +136,14 @@ final class ZenzContext {
             let commonTokens = self.prevInput.commonPrefix(with: tokens)
             llama_kv_cache_seq_rm(context, 0, llama_pos(commonTokens.count), -1)
         }
-        var batch = llama_batch_init(512, 0, 1)
-        let n_ctx = llama_n_ctx(context)
-        let n_kv_req = tokens.count + (Int(n_len) - tokens.count)
-        if n_kv_req > n_ctx {
-            debug("error: n_kv_req > n_ctx, the required KV cache size is not big enough")
+        // the context and the batch hold n_ctx tokens; more would overflow the batch
+        let n_ctx = Int(llama_n_ctx(context))
+        guard !tokens.isEmpty, tokens.count <= n_ctx else {
+            debug("error: \(tokens.count) tokens do not fit the context of \(n_ctx)")
+            return nil
         }
+        var batch = llama_batch_init(Int32(tokens.count), 0, 1)
+        defer { llama_batch_free(batch) }
         for i in tokens.indices {
             llama_batch_add(&batch, tokens[i], Int32(i), [0], logits: logits_start_index <= i)
         }

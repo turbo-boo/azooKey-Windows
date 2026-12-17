@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::{bail, ensure, Context as _, Result};
 use windows::{
-    core::{w, Interface, GUID, HSTRING},
+    core::{w, Interface, GUID, HSTRING, VARIANT},
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::{
@@ -32,9 +32,11 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{GetFocus, MapVirtualKeyW, SetFocus, HKL, MAPVK_VK_TO_VSC},
             TextServices::{
-                CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, ITextStoreACP, ITfContext,
-                ITfContextComposition, ITfDocumentMgr, ITfInputProcessorProfileMgr,
-                ITfKeystrokeMgr, ITfThreadMgr, GUID_TFCAT_TIP_KEYBOARD, TF_INPUTPROCESSORPROFILE,
+                CLSID_TF_InputProcessorProfiles, CLSID_TF_ThreadMgr, ITextStoreACP, ITfCompartment,
+                ITfCompartmentMgr, ITfContext, ITfContextComposition, ITfDocumentMgr,
+                ITfInputProcessorProfileMgr, ITfKeystrokeMgr, ITfThreadMgr,
+                GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE,
+                GUID_TFCAT_TIP_KEYBOARD, TF_CONVERSIONMODE_NATIVE, TF_INPUTPROCESSORPROFILE,
                 TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE, TF_IPPMF_FORPROCESS,
                 TF_PROFILETYPE_INPUTPROCESSOR,
             },
@@ -213,6 +215,8 @@ impl Document {
 }
 
 struct Host {
+    /// this process's TSF client id
+    client: u32,
     thread: ITfThreadMgr,
     keystrokes: ITfKeystrokeMgr,
     profiles: ITfInputProcessorProfileMgr,
@@ -398,6 +402,58 @@ fn enter_ends_the_composition_without_a_synchronous_lock(host: &Host) -> Result<
         Ok(())
     })();
     store::refuse_sync_writes(&doc.store, 0);
+    result
+}
+
+/// The application closes and opens the IME through the open/close state
+/// (as ImmSetOpenStatus does): typing follows it, the IME publishes the
+/// matching conversion mode, and its own mode switches show in the state.
+fn typing_follows_the_open_close_state(host: &Host) -> Result<()> {
+    let compartments = host.thread.cast::<ITfCompartmentMgr>()?;
+    let (open_close, conversion) = unsafe {
+        (
+            compartments.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)?,
+            compartments.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION)?,
+        )
+    };
+    let read = |compartment: &ITfCompartment| -> Result<i32> {
+        // VT_EMPTY until someone sets it
+        Ok(i32::try_from(&unsafe { compartment.GetValue()? }).unwrap_or(0))
+    };
+    let native = |value: i32| value as u32 & TF_CONVERSIONMODE_NATIVE != 0;
+    let doc = &host.first;
+    let before = doc.text();
+    let result = (|| {
+        unsafe { open_close.SetValue(host.client, &VARIANT::from(0))? };
+        ensure!(
+            wait_until(ASYNC_DEADLINE, || Ok(!native(read(&conversion)?)))?,
+            "after the application closed the IME the conversion mode is still {:#x}",
+            read(&conversion)?
+        );
+        ensure!(!host.key(u16::from(b'A'))?, "the IME ate \"A\" after the application closed it");
+
+        unsafe { open_close.SetValue(host.client, &VARIANT::from(1))? };
+        ensure!(
+            wait_until(ASYNC_DEADLINE, || Ok(native(read(&conversion)?)))?,
+            "after the application opened the IME the conversion mode is {:#x}",
+            read(&conversion)?
+        );
+        host.type_romaji("a")?;
+        ensure!(
+            doc.after(&before) == "あ",
+            "after the application opened the IME \"a\" shows {:?}",
+            doc.after(&before)
+        );
+        host.press(VK_ESCAPE, "Escape")?;
+
+        host.press(VK_IME_OFF, "VK_IME_OFF")?;
+        ensure!(read(&open_close)? == 0, "VK_IME_OFF left the IME open");
+        host.press(VK_IME_ON, "VK_IME_ON")?;
+        ensure!(read(&open_close)? != 0, "VK_IME_ON left the IME closed");
+        Ok(())
+    })();
+    // the next check starts in Kana mode whatever happened here
+    let _ = host.key(VK_IME_ON);
     result
 }
 
@@ -735,6 +791,7 @@ fn start(expected: Option<&Path>) -> Result<Host> {
         }
 
         Ok(Host {
+            client,
             thread,
             keystrokes,
             profiles,
@@ -761,7 +818,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let scenarios: [(&str, fn(&Host) -> Result<()>); 13] = [
+    let scenarios: [(&str, fn(&Host) -> Result<()>); 14] = [
         ("Kana mode", |host| host.press(VK_IME_ON, "VK_IME_ON")),
         ("last Backspace ends the composition", last_backspace_ends_the_composition),
         ("Escape cancels", escape_cancels),
@@ -776,6 +833,7 @@ fn main() -> ExitCode {
             "Enter ends the composition without a synchronous lock",
             enter_ends_the_composition_without_a_synchronous_lock,
         ),
+        ("typing follows the open/close state", typing_follows_the_open_close_state),
         ("Latin mode passes letters through", latin_mode_passes_letters_through),
         ("focus change keeps the text in its document", focus_change_keeps_the_text_in_its_document),
     ];

@@ -8,10 +8,10 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
     addDictionaryEntries,
-    loadConfig,
     removeDictionaryEntry,
     type UserDictionaryEntry,
 } from "@/lib/config";
+import { useLoadedConfig } from "@/components/config-gate";
 
 const entryKey = (entry: UserDictionaryEntry) => `${entry.reading}\u0000${entry.word}`;
 
@@ -21,24 +21,18 @@ export const Dictionary = () => {
     const [word, setWord] = useState("");
     const [saving, setSaving] = useState(false);
 
+    const data = useLoadedConfig();
     useEffect(() => {
-        loadConfig()
-            .then((data) => {
-                const loaded = data.dictionary?.entries;
-                if (Array.isArray(loaded)) {
-                    setEntries(
-                        loaded.filter(
-                            (entry): entry is UserDictionaryEntry =>
-                                typeof entry?.reading === "string" &&
-                                typeof entry?.word === "string",
-                        ),
-                    );
-                }
-            })
-            .catch((error) =>
-                toast("ユーザー辞書の読み込みに失敗しました", { description: String(error) }),
+        const loaded = data.dictionary?.entries;
+        if (Array.isArray(loaded)) {
+            setEntries(
+                loaded.filter(
+                    (entry): entry is UserDictionaryEntry =>
+                        typeof entry?.reading === "string" && typeof entry?.word === "string",
+                ),
             );
-    }, []);
+        }
+    }, [data]);
 
     // The changes are applied to the dictionary as it is in the settings file
     // now, so entries that another settings window added or removed in the

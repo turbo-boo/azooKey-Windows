@@ -14,7 +14,8 @@ import {
 import { useEffect, useState } from "react";
 import { toast } from "sonner"
 import { invoke } from '@tauri-apps/api/core';
-import { loadConfig, updateConfig as saveConfig } from "@/lib/config";
+import { updateConfig as saveConfig } from "@/lib/config";
+import { useLoadedConfig } from "@/components/config-gate";
 import {
     Tooltip,
     TooltipContent,
@@ -68,26 +69,22 @@ export const Zenzai = () => {
         alpha: 0.5,
     });
 
-    // Load config on component mount
+    const data = useLoadedConfig();
     useEffect(() => {
-        loadConfig()
-            .then((data) => {
-                const zenzai = data.zenzai;
-                setValue({
-                    enable: zenzai.enable,
-                    profile: zenzai.profile,
-                    backend: zenzai.backend,
-                });
-                setPersonalization({
-                    enabled: data.personalization?.enabled ?? false,
-                    tuner_directory: data.personalization?.tuner_directory ?? "",
-                    alpha: data.personalization?.alpha ?? 0.5,
-                });
-            })
-            .catch((error) => {
-                toast("設定の読み込みに失敗しました", { description: String(error) });
-            });
+        const zenzai = data.zenzai;
+        setValue({
+            enable: zenzai.enable,
+            profile: zenzai.profile,
+            backend: zenzai.backend,
+        });
+        setPersonalization({
+            enabled: data.personalization?.enabled ?? false,
+            tuner_directory: data.personalization?.tuner_directory ?? "",
+            alpha: data.personalization?.alpha ?? 0.5,
+        });
+    }, [data]);
 
+    useEffect(() => {
         invoke("check_capability").then((capability: any) => {
             setCapability({
                 cpu: capability["cpu"],

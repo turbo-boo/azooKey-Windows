@@ -13,7 +13,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
-import { afterSave, changedFields, loadConfig, updateConfig } from "@/lib/config";
+import { afterSave, changedFields, updateConfig } from "@/lib/config";
+import { useLoadedConfig } from "@/components/config-gate";
 
 type LearningMode = "inputAndOutput" | "onlyOutput" | "nothing";
 
@@ -46,30 +47,21 @@ export const General = () => {
         setLoadedMagic(loaded);
     };
 
+    const data = useLoadedConfig();
     useEffect(() => {
-        loadConfig()
-            .then((data) => {
-                const mode = data.learning?.mode;
-                if (
-                    mode === "inputAndOutput" ||
-                    mode === "onlyOutput" ||
-                    mode === "nothing"
-                ) {
-                    setLearningMode(mode);
-                }
-                setLiveConversionEnabled(data.live_conversion?.enabled ?? true);
-                const shortcuts = data.shortcuts ?? {};
-                setShortcutValue({
-                    ctrlSpaceToggle: shortcuts.ctrl_space_toggle ?? true,
-                    altBackquoteToggle: shortcuts.alt_backquote_toggle ?? true,
-                });
-                setPredictionEnabled(data.prediction?.enabled ?? false);
-                showMagic(data);
-            })
-            .catch((error) => {
-                toast("設定の読み込みに失敗しました", { description: String(error) });
-            });
-    }, []);
+        const mode = data.learning?.mode;
+        if (mode === "inputAndOutput" || mode === "onlyOutput" || mode === "nothing") {
+            setLearningMode(mode);
+        }
+        setLiveConversionEnabled(data.live_conversion?.enabled ?? true);
+        const shortcuts = data.shortcuts ?? {};
+        setShortcutValue({
+            ctrlSpaceToggle: shortcuts.ctrl_space_toggle ?? true,
+            altBackquoteToggle: shortcuts.alt_backquote_toggle ?? true,
+        });
+        setPredictionEnabled(data.prediction?.enabled ?? false);
+        showMagic(data);
+    }, [data]);
 
     const updateLearningMode = async (mode: LearningMode) => {
         try {

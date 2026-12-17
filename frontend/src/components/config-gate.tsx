@@ -1,10 +1,18 @@
-import { ReactNode, useCallback, useEffect, useState } from "react";
+import { ReactNode, createContext, useCallback, useContext, useEffect, useState } from "react";
 import { RefreshCcw, TriangleAlert } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { loadConfig } from "@/lib/config";
 
-type State = { kind: "loading" } | { kind: "loaded" } | { kind: "failed"; error: string };
+type State =
+    | { kind: "loading" }
+    | { kind: "loaded"; config: any }
+    | { kind: "failed"; error: string };
+
+const LoadedConfig = createContext<any>(null);
+
+/** The settings the gate read, for the page it shows. */
+export const useLoadedConfig = () => useContext(LoadedConfig);
 
 /**
  * Shows the settings pages only when the settings file can be read. The pages
@@ -18,14 +26,16 @@ export const ConfigGate = ({ children }: { children: ReactNode }) => {
     const check = useCallback(() => {
         setState({ kind: "loading" });
         loadConfig()
-            .then(() => setState({ kind: "loaded" }))
+            .then((config) => setState({ kind: "loaded", config }))
             .catch((error) => setState({ kind: "failed", error: String(error) }));
     }, []);
 
     useEffect(check, [check]);
 
     if (state.kind === "loading") return null;
-    if (state.kind === "loaded") return <>{children}</>;
+    if (state.kind === "loaded") {
+        return <LoadedConfig.Provider value={state.config}>{children}</LoadedConfig.Provider>;
+    }
 
     return (
         <div className="space-y-4 rounded-md border border-destructive p-4">

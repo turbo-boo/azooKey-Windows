@@ -49,9 +49,15 @@ pub const CLIENT_ACCESS_SDDL: &str = "0x12019B";
 /// therefore compute the same path.
 pub fn path(base: &str) -> io::Result<String> {
     let user = ProcessUser::current()?;
+    let session = current_session()?;
+    Ok(format!(r"\\.\pipe\{base}-{}-{session}", user.sid_string()?))
+}
+
+/// The logon session (Remote Desktop session) this process runs in.
+pub fn current_session() -> io::Result<u32> {
     let mut session = 0;
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session)? };
-    Ok(format!(r"\\.\pipe\{base}-{}-{session}", user.sid_string()?))
+    Ok(session)
 }
 
 /// SID string of the user running this process, for the servers' DACL.

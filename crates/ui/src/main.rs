@@ -92,12 +92,22 @@ impl WindowLayout {
     }
 }
 
+/// The WebView2 user data folder. WebView2 cannot share one between logon
+/// sessions, and every session of the user runs its own ui.exe, so each
+/// gets a folder of its own.
 fn webview_data_directory() -> std::path::PathBuf {
-    std::env::var_os("LOCALAPPDATA")
+    let directory = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("Azookey")
-        .join("WebView2")
+        .join("WebView2");
+    match shared::pipe::current_session() {
+        Ok(session) => directory.join(format!("Session{session}")),
+        Err(error) => {
+            eprintln!("Cannot tell the logon session: {error}");
+            directory
+        }
+    }
 }
 
 fn main() -> anyhow::Result<()> {

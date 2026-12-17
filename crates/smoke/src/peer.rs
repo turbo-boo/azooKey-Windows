@@ -21,9 +21,27 @@ use windows::{
     },
 };
 
+/// Opens `pipe`, waiting while every instance is busy: the server creates
+/// the next instance only after it handed one over.
+fn open_when_free(pipe: &str) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match shared::pipe::open_client(pipe) {
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
+            result => return result,
+        }
+    }
+}
+
 /// The process serving `pipe`: its ID and executable.
 pub fn pipe_server(pipe: &str) -> Result<(u32, PathBuf)> {
-    let client = shared::pipe::open_client(pipe).with_context(|| format!("open {pipe}"))?;
+    let client = open_when_free(pipe).with_context(|| format!("open {pipe}"))?;
     let mut process_id = 0;
     unsafe {
         GetNamedPipeServerProcessId(HANDLE(client.as_raw_handle()), &mut process_id)

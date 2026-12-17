@@ -7,7 +7,7 @@ use anyhow::{bail, Context, Result};
 use windows::{
     core::{HSTRING, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, LocalFree, HLOCAL},
+        Foundation::{CloseHandle, LocalFree, ERROR_PIPE_BUSY, HLOCAL},
         Security::{
             Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT},
             AclSizeInformation, GetAce, GetAclInformation, ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
@@ -32,16 +32,27 @@ const OTHER_USERS: [&str; 4] = ["S-1-1-0", "S-1-5-11", "S-1-5-4", "S-1-5-32-545"
 pub fn check_dacl(pipe: &str) -> Result<()> {
     let mut offenders = Vec::new();
     unsafe {
-        let handle = CreateFileW(
-            &HSTRING::from(pipe),
-            READ_CONTROL.0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            None,
-        )
-        .context("open pipe for READ_CONTROL")?;
+        // every instance may be busy until the server creates the next one
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let handle = loop {
+            match CreateFileW(
+                &HSTRING::from(pipe),
+                READ_CONTROL.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            ) {
+                Err(error)
+                    if error.code() == ERROR_PIPE_BUSY.to_hresult()
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50))
+                }
+                result => break result.context("open pipe for READ_CONTROL")?,
+            }
+        };
 
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();

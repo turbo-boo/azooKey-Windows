@@ -235,7 +235,12 @@ async fn check_converter(client: &mut AzookeyServiceClient<Channel>, keys: &str)
     );
 
     // A negative count is rejected instead of crashing the converter.
-    let negative = client.shrink_text(ShrinkTextRequest { offset: -1 }).await;
+    let negative = tokio::time::timeout(
+        CALL_TIMEOUT,
+        client.shrink_text(ShrinkTextRequest { offset: -1 }),
+    )
+    .await
+    .context("ShrinkText(-1) timed out")?;
     ensure!(
         matches!(&negative, Err(status) if status.code() == tonic::Code::InvalidArgument),
         "ShrinkText(-1) returned {negative:?}, expected InvalidArgument"

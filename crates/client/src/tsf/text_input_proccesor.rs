@@ -155,7 +155,10 @@ impl TextServiceFactory_Impl {
         tracing::debug!("AdviseTextLayoutSink");
         let doc_mgr = unsafe { thread_mgr.GetFocus() };
         if let Ok(doc_mgr) = doc_mgr {
-            text_service.advise_text_layout_sink(doc_mgr)?;
+            // without it the candidate window only follows key strokes
+            if let Err(error) = text_service.advise_text_layout_sink(doc_mgr) {
+                tracing::warn!("Cannot follow the document's layout: {error:?}");
+            }
         }
 
         // initialize display attribute

@@ -66,12 +66,32 @@ impl ITfThreadMgrEventSink_Impl for TextServiceFactory_Impl {
 
     #[macros::anyhow]
     fn OnPushContext(&self, _pic: Option<&ITfContext>) -> Result<()> {
+        self.watch_focused_layout();
         Ok(())
     }
 
     #[macros::anyhow]
     fn OnPopContext(&self, _pic: Option<&ITfContext>) -> Result<()> {
+        self.watch_focused_layout();
         Ok(())
+    }
+}
+
+impl TextServiceFactory_Impl {
+    /// Follows the layout of the focused document's top context, which
+    /// changes when a context is pushed or popped.
+    fn watch_focused_layout(&self) {
+        let result = (|| -> Result<()> {
+            let focus = unsafe { self.borrow()?.thread_mgr()?.GetFocus() };
+            let mut text_service = self.borrow_mut()?;
+            match focus {
+                Ok(focus) => text_service.advise_text_layout_sink(focus),
+                Err(_) => text_service.unadvise_text_layout_sink(),
+            }
+        })();
+        if let Err(error) = result {
+            tracing::warn!("Cannot follow the focused document's layout: {error:?}");
+        }
     }
 }
 

@@ -48,7 +48,12 @@ impl TextService {
         self.unadvise_text_layout_sink()?;
 
         unsafe {
-            let context = doc_mgr.GetTop()?;
+            // A document without a context (the focus is on something that
+            // takes no text) has no layout yet; OnPushContext watches the
+            // context once one is pushed.
+            let Ok(context) = doc_mgr.GetTop() else {
+                return Ok(());
+            };
             let cookie = context
                 .cast::<ITfSource>()?
                 .AdviseSink(&ITfTextLayoutSink::IID, &self.this::<ITfTextLayoutSink>()?)?;

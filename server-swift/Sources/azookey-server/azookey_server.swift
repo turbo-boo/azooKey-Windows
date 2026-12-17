@@ -363,6 +363,13 @@ func candidateDisplayText(_ candidate: Candidate) -> String {
     return converter.hasUnsavedLearning
 }
 
+/// Drops the cached index of the saved learning data, which another
+/// session's server has replaced; it is read again on the next lookup.
+@_silgen_name("ReloadLearningMemory")
+@MainActor public func reload_learning_memory() {
+    converter.sendToDicdataStore(.reloadMemory)
+}
+
 @_silgen_name("ResetLearning")
 @MainActor public func reset_learning() {
     converter.sendToDicdataStore(

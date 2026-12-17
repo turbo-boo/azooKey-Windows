@@ -21,16 +21,22 @@ use std::fs::{File, OpenOptions};
 use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 const USE_ZENZAI: bool = true;
 static LIVE_CONVERSION_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Files in the converter's learning directory, see with_learning_lock.
 static LEARNING_FILES: OnceLock<LearningFiles> = OnceLock::new();
+/// The learning generation (see LearningFiles) this server last wrote or
+/// read its learning data at.
+static SEEN_GENERATION: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 
 struct LearningFiles {
     lock: PathBuf,
+    /// Rewritten after every save or reset, so the servers of the other
+    /// sessions know that the files their cached index points into changed.
+    generation: PathBuf,
 }
 
 /// The converter's current composition (see ComposingText.composition_id).
@@ -70,6 +76,7 @@ unsafe extern "C" {
     fn GetInputText() -> *mut c_char;
     fn GetLearningMemoryDirectory() -> *mut c_char;
     fn HasUnsavedLearning() -> bool;
+    fn ReloadLearningMemory();
     fn GetComposedText(lengthPtr: *mut c_int, requestRichCandidates: bool) -> *mut *mut FFICandidate;
     fn CommitCandidate(candidateIndex: c_int);
     fn FlushLearning();
@@ -123,8 +130,15 @@ fn initialize(path: &str) {
     };
     let files = LearningFiles {
         lock: directory.join("memory.lock"),
+        generation: directory.join("memory.generation"),
     };
+    // the converter has just read the learning data
+    *lock_ignoring_poison(&SEEN_GENERATION) = std::fs::read(&files.generation).ok();
     let _ = LEARNING_FILES.set(files);
+}
+
+fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Runs `update`, a save or reset of the learning data, while holding the
@@ -155,7 +169,34 @@ async fn with_learning_lock(update: impl FnOnce()) -> Result<(), Status> {
     let _lock =
         lock.map_err(|error| Status::unavailable(format!("cannot lock the learning data: {error}")))?;
     update();
+
+    let generation = format!(
+        "{}-{}",
+        std::process::id(),
+        RandomState::new().hash_one(std::time::SystemTime::now())
+    );
+    if let Err(error) = std::fs::write(&files.generation, &generation) {
+        eprintln!("Cannot publish the learning data generation: {error}");
+    }
+    *lock_ignoring_poison(&SEEN_GENERATION) = Some(generation.into_bytes());
     Ok(())
+}
+
+/// Drops the converter's cached index of the learning data when another
+/// session's server saved or reset it since this server last read it:
+/// the index would point into the new files at the wrong places.
+fn reload_learning_if_changed() {
+    let Some(files) = LEARNING_FILES.get() else {
+        return;
+    };
+    let Ok(current) = std::fs::read(&files.generation) else {
+        return;
+    };
+    let mut seen = lock_ignoring_poison(&SEEN_GENERATION);
+    if seen.as_deref() != Some(current.as_slice()) {
+        unsafe { ReloadLearningMemory() };
+        *seen = Some(current);
+    }
 }
 
 /// Saves the learning data unless there is nothing new to save. The text
@@ -469,6 +510,7 @@ impl AzookeyService for MyAzookeyService {
     ) -> Result<Response<ClearTextResponse>, Status> {
         claim_composition(&request)?;
         clear_text();
+        reload_learning_if_changed();
         Ok(Response::new(ClearTextResponse {}))
     }
 

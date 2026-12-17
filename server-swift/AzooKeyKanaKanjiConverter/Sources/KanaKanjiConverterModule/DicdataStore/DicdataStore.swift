@@ -114,12 +114,16 @@ public final class DicdataStore {
         case setRequestOptions(ConvertRequestOptions)
         case forgetMemory(Candidate)
         case closeKeyboard
+        /// 別のプロセスが学習データを保存した場合に、キャッシュした学習データの索引を読み込み直す
+        case reloadMemory
     }
 
     func sendToDicdataStore(_ data: Notification) {
         switch data {
         case .closeKeyboard:
             self.closeKeyboard()
+        case .reloadMemory:
+            self.reloadMemory()
         case .importOSUserDict(let dicdata), .importDynamicUserDict(let dicdata):
             self.dynamicUserDict = dicdata
             self.dynamicUserDict.mutatingForeach {

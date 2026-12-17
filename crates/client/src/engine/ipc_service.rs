@@ -43,8 +43,8 @@ const MAGIC_RPC_TIMEOUT: Duration = Duration::from_secs(70);
 /// typing, and a recovered one is used again at most 10 seconds later.
 const PAUSE_AFTER_MISSED_DEADLINE: Duration = Duration::from_secs(10);
 
-/// ClearText does no conversion work; a server that cannot answer it within
-/// a second is not usable for typing.
+/// Ping does no work; a server that cannot answer it within a second is not
+/// usable for typing.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Whether the converter may be called.
@@ -343,17 +343,13 @@ impl IPCService {
     }
 
     /// Checks within PROBE_TIMEOUT that the converter answers, ending or
-    /// renewing the pause. ClearText also claims the converter for this
-    /// connection; compositions elsewhere replay their input when they see
-    /// the new composition id.
+    /// renewing the pause. Ping leaves the composition of other
+    /// applications alone.
     pub fn probe(&mut self) -> Result<()> {
-        let request = tonic::Request::new(shared::proto::ClearTextRequest {});
+        let request = tonic::Request::new(shared::proto::PingRequest {});
         let runtime = self.runtime.clone();
-        let result = block_on_with_deadline(
-            &runtime,
-            PROBE_TIMEOUT,
-            self.azookey_client.clear_text(request),
-        );
+        let result =
+            block_on_with_deadline(&runtime, PROBE_TIMEOUT, self.azookey_client.ping(request));
         match result {
             Ok(response) => {
                 // an error reply still comes from a server that answers

@@ -101,13 +101,9 @@ impl ITfTextInputProcessor_Impl for TextServiceFactory_Impl {
 
 impl TextServiceFactory_Impl {
     fn activate(&self, ptim: Option<&ITfThreadMgr>, tid: u32) -> Result<()> {
-        // Connect eagerly when possible. If the server is not up yet (e.g. right
-        // after logon), keep activating: IMEState::ipc_service() reconnects on
-        // the next key, and keys pass through to the app until then.
-        if let Err(error) = IMEState::ipc_service() {
-            tracing::warn!("IPC service is not available yet: {error:?}");
-        }
-
+        // The server is connected to on the first key (IMEState::ipc_service):
+        // every application that loads the text service activates it, most
+        // without ever typing, and none should wait for the server here.
         let mut text_service = self.borrow_mut()?;
 
         text_service.tid = tid;

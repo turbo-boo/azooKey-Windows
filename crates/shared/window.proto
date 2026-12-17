@@ -32,6 +32,14 @@ message SetInputModeRequest {
 // 候補ウィンドウ制御に対する空のレスポンス
 message EmptyResponse {}
 
+// 候補ウィンドウに表示する内容のすべて。届いたものをそのまま反映する
+message WindowState {
+  repeated string candidates = 1;
+  int32 selection = 2;
+  bool visible = 3;
+  WindowPosition position = 4; // 省略すると位置は変えない
+}
+
 // 候補ウィンドウの制御サービス定義
 service WindowService {
   rpc ShowWindow (EmptyResponse) returns (EmptyResponse); // ウィンドウを表示
@@ -40,4 +48,7 @@ service WindowService {
   rpc SetSelection (SetSelectionRequest) returns (EmptyResponse); // 変換候補を選択
   rpc SetWindowPosition (SetPositionRequest) returns (EmptyResponse); // ウィンドウの位置を設定
   rpc SetInputMode (SetInputModeRequest) returns (EmptyResponse); // 変換モードの設定
+  // 状態をまとめて設定する。メタデータ WINDOW_OWNER_METADATA で送り主を示すと、
+  // 別の送り主が表示したウィンドウはその送り主以外からは隠されない
+  rpc SetWindowState (WindowState) returns (EmptyResponse);
 }

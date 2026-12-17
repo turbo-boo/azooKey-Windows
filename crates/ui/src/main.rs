@@ -120,9 +120,7 @@ async fn run() -> anyhow::Result<()> {
     // initialize window controller
     let (tx, mut rx) = mpsc::channel(32);
     let window_controller = WindowController::new(tx.clone());
-    let grpc_service = WindowService {
-        controller: window_controller.clone(),
-    };
+    let grpc_service = WindowService::new(window_controller.clone());
 
     // start grpc server
     let incoming = TonicNamedPipeServer::new(shared::pipe::UI_PIPE)?;

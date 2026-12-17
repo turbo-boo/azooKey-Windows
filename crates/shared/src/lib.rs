@@ -14,6 +14,10 @@ pub mod proto {
     /// Request metadata naming the composition_id an edit applies to; see
     /// AzookeyService in service.proto.
     pub const COMPOSITION_ID_METADATA: &str = "azookey-composition-id";
+    /// Request metadata naming the text service (a non-zero number in
+    /// decimal) that sends a window state; see SetWindowState in
+    /// window.proto.
+    pub const WINDOW_OWNER_METADATA: &str = "azookey-window-owner";
 }
 
 /// Exempts `process` from EcoQoS execution-speed throttling. The converter

@@ -74,7 +74,14 @@ extension LOUDS {
     @inlinable
     static func parseBinary(binary: Data) -> [DicdataElement] {
         // 最初の2byteがカウント
+        guard binary.count >= 2 else {
+            return []
+        }
         let count = binary[binary.startIndex ..< binary.startIndex + 2].toArray(of: UInt16.self)[0]
+        guard binary.count >= 2 + Int(count) * 10 else {
+            debug("getDataForLoudstxt3: truncated entry")
+            return []
+        }
         var index = binary.startIndex + 2
         var dicdata: [DicdataElement] = []
         dicdata.reserveCapacity(Int(count))
@@ -119,16 +126,45 @@ extension LOUDS {
             }
         }
 
-        let lc = binary[0..<2].toArray(of: UInt16.self)[0]
-        let header_endIndex: UInt32 = 2 + UInt32(lc) * UInt32(MemoryLayout<UInt32>.size)
-        let ui32array = binary[2..<header_endIndex].toArray(of: UInt32.self)
-
+        guard let header = loudstxt3Header(binary) else {
+            return []
+        }
         let result: [DicdataElement] = indices.flatMap {(index: Int) -> [DicdataElement] in
-            let startIndex = Int(ui32array[index])
-            let endIndex = index == (lc - 1) ? binary.endIndex : Int(ui32array[index + 1])
-            return parseBinary(binary: binary[startIndex ..< endIndex])
+            guard let range = loudstxt3EntryRange(binary, header: header, index: index) else {
+                return []
+            }
+            return parseBinary(binary: binary[range])
         }
         return result
+    }
+
+    /// The offsets table of a loudstxt3 file, or nil when the file is too short for it.
+    private static func loudstxt3Header(_ binary: Data) -> [UInt32]? {
+        guard binary.count >= 2 else {
+            return nil
+        }
+        let lc = Int(binary[binary.startIndex ..< binary.startIndex + 2].toArray(of: UInt16.self)[0])
+        let headerEnd = 2 + lc * MemoryLayout<UInt32>.size
+        guard binary.count >= headerEnd else {
+            return nil
+        }
+        return binary[binary.startIndex + 2 ..< binary.startIndex + headerEnd].toArray(of: UInt32.self)
+    }
+
+    /// The bytes of entry `index`, or nil when the index or the offsets do not fit the file:
+    /// learning data replaced by another process may not match the cached LOUDS.
+    private static func loudstxt3EntryRange(_ binary: Data, header: [UInt32], index: Int) -> Range<Int>? {
+        guard header.indices.contains(index) else {
+            debug("getDataForLoudstxt3: index \(index) out of range")
+            return nil
+        }
+        let start = binary.startIndex + Int(header[index])
+        let end = index == header.count - 1 ? binary.endIndex : binary.startIndex + Int(header[index + 1])
+        guard binary.startIndex <= start, start <= end, end <= binary.endIndex else {
+            debug("getDataForLoudstxt3: entry \(index) out of range")
+            return nil
+        }
+        return start ..< end
     }
 
     /// indexとの対応を維持したバージョン
@@ -147,14 +183,15 @@ extension LOUDS {
             }
         }
 
-        let lc = binary[0..<2].toArray(of: UInt16.self)[0]
-        let header_endIndex: UInt32 = 2 + UInt32(lc) * UInt32(MemoryLayout<UInt32>.size)
-        let ui32array = binary[2..<header_endIndex].toArray(of: UInt32.self)
+        guard let header = loudstxt3Header(binary) else {
+            return []
+        }
         var result: [(loudsNodeIndex: Int, dicdata: [DicdataElement])] = []
         for (trueIndex, keyIndex) in indices {
-            let startIndex = Int(ui32array[keyIndex])
-            let endIndex = keyIndex == (lc - 1) ? binary.endIndex : Int(ui32array[keyIndex + 1])
-            result.append((trueIndex, parseBinary(binary: binary[startIndex ..< endIndex])))
+            guard let range = loudstxt3EntryRange(binary, header: header, index: keyIndex) else {
+                continue
+            }
+            result.append((trueIndex, parseBinary(binary: binary[range])))
         }
         return result
     }

@@ -26,8 +26,12 @@ use std::time::Duration;
 
 const USE_ZENZAI: bool = true;
 static LIVE_CONVERSION_ENABLED: AtomicBool = AtomicBool::new(true);
-/// Lock file in the converter's learning directory, see with_learning_lock.
-static LEARNING_LOCK: OnceLock<PathBuf> = OnceLock::new();
+/// Files in the converter's learning directory, see with_learning_lock.
+static LEARNING_FILES: OnceLock<LearningFiles> = OnceLock::new();
+
+struct LearningFiles {
+    lock: PathBuf,
+}
 
 /// The converter's current composition (see ComposingText.composition_id).
 /// Starts from a random value so a restarted server never repeats the
@@ -65,6 +69,7 @@ unsafe extern "C" {
     fn GetInputCount() -> c_int;
     fn GetInputText() -> *mut c_char;
     fn GetLearningMemoryDirectory() -> *mut c_char;
+    fn HasUnsavedLearning() -> bool;
     fn GetComposedText(lengthPtr: *mut c_int, requestRichCandidates: bool) -> *mut *mut FFICandidate;
     fn CommitCandidate(candidateIndex: c_int);
     fn FlushLearning();
@@ -114,21 +119,27 @@ fn initialize(path: &str) {
     let directory = unsafe {
         let path = CString::new(path).expect("CString::new failed");
         Initialize(path.as_ptr(), USE_ZENZAI);
-        take_string(GetLearningMemoryDirectory())
+        PathBuf::from(take_string(GetLearningMemoryDirectory()))
     };
-    let _ = LEARNING_LOCK.set(PathBuf::from(directory).join("memory.lock"));
+    let files = LearningFiles {
+        lock: directory.join("memory.lock"),
+    };
+    let _ = LEARNING_FILES.set(files);
 }
 
 /// Runs `update`, a save or reset of the learning data, while holding the
 /// learning lock. Every session of the user runs its own server and all of
 /// them keep learning in the same directory. Saving reads the stored data,
 /// merges into it and replaces the files, so two servers saving at once
-/// lose one's learning or mix their files.
-fn with_learning_lock(update: impl FnOnce()) -> Result<(), Status> {
-    let lock = || -> std::io::Result<File> {
-        let path = LEARNING_LOCK
-            .get()
-            .ok_or_else(|| std::io::Error::other("the converter is not initialized"))?;
+/// lose one's learning or mix their files. The lock is waited for on a
+/// blocking thread: another session's save must not stop this server's
+/// conversions. `update` runs on the converter's thread.
+async fn with_learning_lock(update: impl FnOnce()) -> Result<(), Status> {
+    let files = LEARNING_FILES
+        .get()
+        .ok_or_else(|| Status::unavailable("the converter is not initialized"))?;
+    let path = files.lock.clone();
+    let lock = tokio::task::spawn_blocking(move || -> std::io::Result<File> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -138,11 +149,31 @@ fn with_learning_lock(update: impl FnOnce()) -> Result<(), Status> {
         // released when the file is closed
         file.lock()?;
         Ok(file)
-    };
-    let _lock = lock()
-        .map_err(|error| Status::unavailable(format!("cannot lock the learning data: {error}")))?;
+    })
+    .await
+    .map_err(|error| Status::internal(error.to_string()))?;
+    let _lock =
+        lock.map_err(|error| Status::unavailable(format!("cannot lock the learning data: {error}")))?;
     update();
     Ok(())
+}
+
+/// Saves the learning data unless there is nothing new to save. The text
+/// service asks for this whenever it is deactivated (an application closes
+/// or switches the input method), so the caller does not wait for the save
+/// or for another session's server to finish its own.
+fn flush_learning_in_background() {
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if !unsafe { HasUnsavedLearning() } || PENDING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // A current-thread runtime runs the task on the converter's thread.
+    tokio::spawn(async {
+        if let Err(error) = with_learning_lock(|| unsafe { FlushLearning() }).await {
+            eprintln!("Cannot save the learning data: {error}");
+        }
+        PENDING.store(false, Ordering::Relaxed);
+    });
 }
 
 /// The text the converter is given crosses the FFI as a C string, which
@@ -518,7 +549,7 @@ impl AzookeyService for MyAzookeyService {
         &self,
         _: Request<shared::proto::FlushLearningRequest>,
     ) -> Result<Response<shared::proto::FlushLearningResponse>, Status> {
-        with_learning_lock(|| unsafe { FlushLearning() })?;
+        flush_learning_in_background();
         Ok(Response::new(shared::proto::FlushLearningResponse {}))
     }
 
@@ -527,7 +558,7 @@ impl AzookeyService for MyAzookeyService {
         request: Request<shared::proto::ResetLearningRequest>,
     ) -> Result<Response<shared::proto::ResetLearningResponse>, Status> {
         require_medium_integrity(&request)?;
-        with_learning_lock(|| unsafe { ResetLearning() })?;
+        with_learning_lock(|| unsafe { ResetLearning() }).await?;
         Ok(Response::new(shared::proto::ResetLearningResponse {}))
     }
 

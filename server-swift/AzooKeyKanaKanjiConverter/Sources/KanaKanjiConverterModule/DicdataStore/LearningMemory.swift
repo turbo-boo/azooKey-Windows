@@ -474,6 +474,10 @@ struct TemporalLearningMemoryTrie {
     fileprivate var dicdata: [DicdataElement] = []
     fileprivate var metadata: [MetadataElement] = []
 
+    var isEmpty: Bool {
+        self.dicdata.isEmpty
+    }
+
     /// 同じノードにあることがわかっているデータを一括で追加する場面で利用する関数
     /// 主にマージ時の利用を想定
     fileprivate mutating func append(dicdata: [DicdataElement], chars: [UInt8], metadata: [MetadataElement]) {
@@ -651,6 +655,10 @@ final class LearningManager {
 
     var enabled: Bool {
         (!self.memoryCollapsed) && self.options.learningType.needUsingMemory
+    }
+
+    var hasUnsavedMemory: Bool {
+        self.options.learningType.needUpdateMemory && !self.temporaryMemory.isEmpty
     }
 
     init() {
@@ -844,7 +852,8 @@ final class LearningManager {
     }
 
     func save() {
-        if !options.learningType.needUpdateMemory {
+        // 何も学習していなければ、保存済みのデータを読み直して書き直す必要はない
+        if !self.hasUnsavedMemory {
             return
         }
         do {

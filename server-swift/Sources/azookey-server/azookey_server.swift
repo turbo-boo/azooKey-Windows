@@ -357,6 +357,12 @@ func candidateDisplayText(_ candidate: Candidate) -> String {
     converter.sendToDicdataStore(.closeKeyboard)
 }
 
+/// Whether FlushLearning has anything to save.
+@_silgen_name("HasUnsavedLearning")
+@MainActor public func has_unsaved_learning() -> Bool {
+    return converter.hasUnsavedLearning
+}
+
 @_silgen_name("ResetLearning")
 @MainActor public func reset_learning() {
     converter.sendToDicdataStore(

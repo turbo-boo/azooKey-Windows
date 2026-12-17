@@ -117,6 +117,11 @@ import EfficientNGram
     public func sendToDicdataStore(_ data: DicdataStore.Notification) {
         self.converter.dicdataStore.sendToDicdataStore(data)
     }
+
+    /// 保存していない学習があるか
+    public var hasUnsavedLearning: Bool {
+        self.converter.dicdataStore.hasUnsavedLearning
+    }
     /// 確定操作後、内部状態のキャッシュを変更する関数。
     /// - Parameters:
     ///   - candidate: 確定された候補。

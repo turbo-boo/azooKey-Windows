@@ -165,6 +165,11 @@ public final class DicdataStore {
         self.reloadUser()
     }
 
+    /// 保存していない学習があるか
+    var hasUnsavedLearning: Bool {
+        self.learningManager.hasUnsavedMemory
+    }
+
     /// ペナルティ関数。文字数で決める。
     @inlinable static func getPenalty(data: borrowing DicdataElement) -> PValue {
         -2.0 / PValue(data.word.count)

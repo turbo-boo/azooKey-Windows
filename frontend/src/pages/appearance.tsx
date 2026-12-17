@@ -14,7 +14,7 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { changedFields, loadConfig, updateConfig } from "@/lib/config";
+import { afterSave, changedFields, loadConfig, updateConfig } from "@/lib/config";
 
 type ThemeConfig = {
     mode: string;
@@ -65,9 +65,13 @@ export const Appearance = () => {
     }, []);
 
     const saveTheme = async () => {
+        const submitted = theme;
         setSaving(true);
         try {
-            showTheme(await updateConfig({ theme: changedFields(loadedTheme, theme) }));
+            const data = await updateConfig({ theme: changedFields(loadedTheme, submitted) });
+            const saved = { ...defaults, ...(data.theme ?? {}) };
+            setLoadedTheme(saved);
+            setTheme((current) => afterSave(current, submitted, saved));
             toast("テーマを保存しました");
         } catch (error) {
             toast("テーマの保存に失敗しました", { description: String(error) });

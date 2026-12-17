@@ -13,7 +13,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { toast } from "sonner";
-import { changedFields, loadConfig, updateConfig } from "@/lib/config";
+import { afterSave, changedFields, loadConfig, updateConfig } from "@/lib/config";
 
 type LearningMode = "inputAndOutput" | "onlyOutput" | "nothing";
 
@@ -38,6 +38,7 @@ export const General = () => {
     // The magic conversion settings as last loaded or saved, to save only the
     // fields edited in this window.
     const [loadedMagic, setLoadedMagic] = useState(defaultMagic);
+    const [savingMagic, setSavingMagic] = useState(false);
 
     const showMagic = (data: any) => {
         const loaded = { ...defaultMagic, ...(data.magic_conversion ?? {}) };
@@ -118,17 +119,25 @@ export const General = () => {
             toast("APIエンドポイントとモデル名を入力してください");
             return;
         }
+        const submitted = magic;
         const edited = {
-            ...magic,
+            ...submitted,
             // The backend stores whole seconds; a fraction would fail the save.
-            timeout_seconds: Math.min(60, Math.max(1, Math.round(Number(magic.timeout_seconds)) || 10)),
+            timeout_seconds: Math.min(60, Math.max(1, Math.round(Number(submitted.timeout_seconds)) || 10)),
         };
-        const data = await updateGeneralConfig({
-            magic_conversion: changedFields(loadedMagic, edited),
-        });
-        if (data) {
-            showMagic(data);
-            toast("いい感じ変換の設定を保存しました");
+        setSavingMagic(true);
+        try {
+            const data = await updateGeneralConfig({
+                magic_conversion: changedFields(loadedMagic, edited),
+            });
+            if (data) {
+                const saved = { ...defaultMagic, ...(data.magic_conversion ?? {}) };
+                setLoadedMagic(saved);
+                setMagic((current) => afterSave(current, submitted, saved));
+                toast("いい感じ変換の設定を保存しました");
+            }
+        } finally {
+            setSavingMagic(false);
         }
     };
 
@@ -305,7 +314,7 @@ export const General = () => {
                                 onChange={(event) => setMagic((current) => ({ ...current, timeout_seconds: Number(event.target.value) }))}
                             />
                         </label>
-                        <Button onClick={saveMagic}>保存</Button>
+                        <Button onClick={saveMagic} disabled={savingMagic}>保存</Button>
                     </div>
                 </div>
             </section>

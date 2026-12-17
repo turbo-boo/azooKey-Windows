@@ -44,6 +44,22 @@ export const removeDictionaryEntry = (entry: UserDictionaryEntry) =>
     save<UserDictionaryEntry[]>("remove_dictionary_entry", { entry });
 
 /**
+ * The form after `submitted` was saved as `saved`: the fields edited since the
+ * save started keep their new values, the others show what was saved.
+ */
+export const afterSave = <T extends Record<string, unknown>>(
+    current: T,
+    submitted: T,
+    saved: T,
+): T =>
+    Object.fromEntries(
+        Object.entries(saved).map(([key, value]) => [
+            key,
+            current[key] !== submitted[key] ? current[key] : value,
+        ]),
+    ) as T;
+
+/**
  * The fields of a form that the user changed since it was loaded. Saving only
  * these keeps the fields that another window changed in the meantime.
  */

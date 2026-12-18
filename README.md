@@ -1,175 +1,304 @@
 # azooKey for Windows
 
-[AzooKeyKanaKanjiConverter](https://github.com/azooKey/AzooKeyKanaKanjiConverter)を利用したWindows版IMEです。
+[AzooKeyKanaKanjiConverter](https://github.com/azooKey/AzooKeyKanaKanjiConverter)を利用した、Windows向けの日本語入力システム（IME）です。
 
 > [!WARNING]
-> 現在開発中であるため、安定性や機能に関しては保証できません。使用する際は自己責任でお願いします。
+> 現在開発中のため、安定性や機能は保証できません。自己責任でお使いください。
 
-# インストール方法
-[Release](https://github.com/fkunn1326/azooKey-Windows/releases)から`azookey-setup.exe`をダウンロードし、インストーラーを実行してください。
+## インストール
 
-インストールには管理者権限が必要です。インストール先は`C:\Program Files\Azookey`に固定されており、`/DIR=`などで別のフォルダーを指定することはできません。変換エンジンはログオン時に、そのPCのすべてのユーザーで起動します。
+[Release](https://github.com/fkunn1326/azooKey-Windows/releases)から`azookey-setup.exe`をダウンロードして実行してください。開発中の最新版は、GitHub Actionsの各実行の成果物`azookey-setup`からも入手できます（GitHubへのログインが必要です）。
 
-# 機能
+- 64ビット版のWindowsが必要です。入力するアプリは64ビット版・32ビット版のどちらでも使えます。
+- インストールには管理者権限が必要です。インストール先は`C:\Program Files\Azookey`に固定されており、`/DIR=`などで変えることはできません。
+- 必要に応じて、Visual C++ ランタイム（x64・x86）とWebView2ランタイムも一緒にインストールされます。設定アプリもここで入ります。
+- 変換エンジンと候補ウィンドウは、タスク「Azookey Startup」によって、PCのすべてのユーザーのログオン時に起動します。
 
-- [x] ライブ変換
-- [x] Zenzaiを使用したニューラルかな漢字変換
+### 更新
 
-- [x] 学習機能
-- [x] 辞書登録機能
-- [x] テーマ変更機能
-- [x] 辞書のインポート/エクスポート機能
-- [x] いい感じ変換
-- [x] 個人最適化システム
-- [x] 予測変換
+- 動いているazooKeyを止めてからファイルを入れ替え、止めたすべてのセッションで起動し直します。
+- IMEを読み込んでいるアプリが使っているファイルは、PCの再起動時に置き換わります。セットアップが再起動を求めたら、再起動してください。
+- 以前の版が別のフォルダーにある場合は、新しい版を入れ終えてから削除します。途中で取り消した場合、以前の版はそのまま残ります。
 
-# 設定
+### アンインストール
 
-設定は`%APPDATA%\Azookey\settings.json`に保存されます。不正な値がある項目は既定値として読み込み、ほかの項目はそのまま使います。ファイル自体を読み込めない場合、設定画面はエラーを表示し、ファイルを上書きしません。
+Windowsの「設定」→「アプリ」から削除できます。設定・ユーザー辞書・学習データ（`%APPDATA%\Azookey`）は残るため、不要なら手動で削除してください。
 
-## 入力モード切替ショートカット
+## 使い方
 
-- `Ctrl + Space`: 英数/かなを切り替え
-- `` Alt + ` ``: 英数/かなを切り替え
-- `VK_IME_ON` (`0x16`): かな入力へ切り替え
-- `VK_IME_OFF` (`0x1A`): 英数入力へ切り替え
+### 入力モードの切り替え
 
-`Ctrl + Space` と `` Alt + ` `` は設定画面から個別に無効化できます。Shift + Spaceは一般的なアプリ操作と競合しやすいため割り当てていません。
-## 学習
+| キー | 動作 |
+|---|---|
+| `Ctrl + Space` | 英数とかなを切り替え |
+| `` Alt + ` `` | 英数とかなを切り替え |
+| 半角/全角 | 英数とかなを切り替え |
+| `VK_IME_ON` (`0x16`) | かなへ切り替え |
+| `VK_IME_OFF` (`0x1A`) | 英数へ切り替え |
 
-一般設定から学習モードを選択できます。学習履歴はリセット可能です。
+入力中に切り替えると、表示中の文字を確定してから切り替わります。アプリがIMEのオン・オフを切り替えた場合も、それに従います。
 
-## ユーザー辞書
+`Ctrl + Space`と`` Alt + ` ``は、設定アプリで個別に無効にできます。`Shift + Space`は、アプリの操作とぶつかりやすいため割り当てていません。
 
-「読み → 単語」を登録できます。JSONとTSVに加えて、Microsoft IME系のUTF-16テキスト辞書のインポート・エクスポートに対応しています。
+### 入力中のキー
 
-## 外観
+「入力中」はひらがなを打っている状態です。ライブ変換が有効なら、変換結果と候補の一覧も表示されます。「変換中」は、Spaceなどで変換して候補を選んでいる状態です。
 
-候補ウィンドウの配色、背景画像、カスタムCSSを設定できます。
+| キー | 入力中 | 変換中 |
+|---|---|---|
+| Space / Tab | 変換する | 次の候補へ |
+| ↓ | 候補の一覧が出ていれば次の候補へ。出ていなければ変換する | 次の候補へ |
+| ↑ | 前の候補へ | 前の候補へ |
+| Enter | 表示どおりに確定する | 選んだ候補を確定する |
+| Backspace | 1文字消す | 1文字消して入力中に戻る |
+| Esc | 入力を取り消す | 入力を取り消す |
+| 文字キー | 入力を続ける | 選んだ候補を確定し、続けて入力する |
+| F5 | いい感じ変換（有効時） | いい感じ変換（有効時） |
+| F6〜F10 | ひらがな・全角カタカナ・半角カタカナ・全角英数・半角英数に変える | 同左 |
+| ← / → | 何もしない（文字の末尾から動かない） | 同左 |
 
-## 予測変換
+- 候補が入力の一部だけに当たるときは、Enterでその部分を確定し、残りの入力を続けます。
+- かなモードでは、数字キーも入力として扱います。
+- 入力中に`Ctrl`を使うショートカットを押すと、入力中の文字を取り消してから、ショートカットをアプリに渡します。
 
-有効にすると、変換確定後にKanaKanjiConverterの確定後予測候補を表示します。候補確定後も続けて予測できます。
+### 予測候補の選択中
 
-## いい感じ変換
+予測変換が有効なとき、確定後に出る予測候補では次のキーを使います。
 
-OpenAI互換Chat Completions APIを設定すると、入力中にF5を押した時だけAI変換候補を生成します。外部APIのエンドポイントはHTTPS必須で、HTTPはループバックアドレス（`localhost`、`127.0.0.1`、`[::1]`など）のみ許可しています。APIキーを設定した場合はローカルの設定ファイルに保存されるため、設定ファイルを共有しないでください。
+| キー | 動作 |
+|---|---|
+| Enter | 候補を確定し、続く予測候補を表示する |
+| Space / Tab / ↓ | 次の候補へ |
+| ↑ | 前の候補へ |
+| Esc / Backspace | 予測候補を閉じる |
+| 文字キー | 予測候補を閉じ、新しく入力を始める |
 
-## 個人最適化
+## 機能
 
-Zenzai有効時に、Tunerが生成した `p13n_v1` ディレクトリを指定できます。`original_*.marisa` と `lm_*.marisa` の必要ファイルを検証してから個人N-gramモデルを読み込みます。
+### ライブ変換
 
-## Zenzai
+既定で有効です。入力中に、変換結果と候補の一覧を更新し続けます。無効にすると入力中は変換せず、SpaceまたはTabで変換します。
 
-### 変換プロファイル
-設定で変換プロファイルを指定すると、プロファイルに応じた変換候補が表示されます。
+### 学習
 
-### 個人最適化
-[Tuner](https://github.com/azooKey/Tuner)で生成した `p13n_v1` ディレクトリを設定画面から指定できます。
-`original_*.marisa` と `lm_*.marisa` の必須モデルを確認してからZenzaiへ読み込みます。
+確定した候補を、次からの候補の順位に反映します。設定アプリで次のどれかを選べます。
 
-### バックエンド
-以下の3種類のバックエンドをサポートしています。新規設定ではVulkanを既定にし、Vulkanランタイムを利用できない場合はlauncherがCPUへフォールバックします。
+- 学習する（既定）
+- 新たな学習を停止：これまでの学習は使い、新しくは学習しません。
+- これまでの学習を反映しない
 
-- **CPU**: 動作が非常に遅いため、非推奨です。
-- **CUDA**: NvidiaのGPU専用。[CUDA Toolkit 12系](https://developer.nvidia.com/cuda-downloads)をインストールする必要があります。
-- **Vulkan**: GPUのドライバーに標準で含まれているため、追加のインストールは不要です。
+学習履歴は設定アプリからリセットできます。学習データは`%APPDATA%\Azookey\LearningMemory`に保存し、同じユーザーのすべてのセッションで共有します。保存はアプリを閉じたときやIMEを切り替えたときに裏で行い、新しく学習したことがなければ書き直しません。ほかのセッションが保存した内容は、次に入力を始めたときに読み込みます。
 
-## ユーザー辞書
+### 予測変換
 
-設定画面から「読み → 単語」を登録できます。登録内容は設定ファイルへ保存され、変換サーバーへ即時反映されます。読みと単語には、タブや改行などの制御文字を使えません。
+既定で無効です。有効にすると、変換を確定した直後に、続きそうな語の候補を表示します。予測候補を確定すると、さらに続く予測候補を表示します。
 
-JSON、TSV、Microsoft IME形式のテキスト辞書をインポートできます。エクスポートはJSON、TSV、Microsoft IME向けUTF-16LEテキストに対応しています。
+### ユーザー辞書
 
-## テーマ
+「読み → 単語」を登録できます。登録した単語は、変換エンジンにすぐ反映されます。読みと単語には、タブや改行などの制御文字は使えません。
 
-候補ウィンドウのライト/ダーク/システム配色、背景色、文字色、アクセント色、選択色、背景画像、カスタムCSSを設定できます。4 MiBを超える背景画像は表示されません。
+| | 対応する形式 |
+|---|---|
+| インポート | JSON、TSV、Microsoft IME形式のテキスト辞書 |
+| エクスポート | JSON、TSV、Microsoft IME向けUTF-16LEテキスト |
 
-## いい感じ変換
+### 外観
 
-設定画面でOpenAI互換APIのエンドポイント、モデル、APIキー、変換指示を設定できます。通常入力中には外部APIへ送信しません。変換対象がある状態で `F5` を押した時だけAPIへ送り、最大5件の変換候補を表示します。
+候補ウィンドウの次の項目を設定できます。
 
-## ライブ変換
+- 配色（ライト・ダーク・システム）
+- 背景色・文字色・アクセント色
+- 選んだ候補の背景色と枠の色
+- 背景画像（4 MiBを超える画像は表示されません）
+- カスタムCSS
 
-設定画面からライブ変換を切り替えられます。有効時は入力中に変換候補を更新します。無効時は通常の打鍵では変換候補を計算せず、SpaceまたはTabを押した時に変換を開始します。
+### Zenzai
 
-## 予測変換
+ニューラルネットワークによるかな漢字変換です。設定アプリの「Zenzai」で有効にします（既定は無効）。モデルにはzenz-v3-smallを同梱しています。
 
-有効化すると通常候補を確定した直後にKanaKanjiConverterの確定後予測候補を表示します。Enterで候補を確定すると、続く予測候補も表示できます。
+- **変換プロファイル**：設定すると、プロファイルに合わせた候補を出します。
+- **個人最適化**：[Tuner](https://github.com/azooKey/Tuner)で作った`p13n_v1`ディレクトリを指定します。必要なファイル（`original_*.marisa`と`lm_*.marisa`）がそろっているかを確かめてから読み込みます。反映の強さは0〜1で設定でき、既定は0.5です。
+- **バックエンド**：次の3つから選べます。選んだものが使えないときはCPUで動きます。変更はPCの再起動後に反映されます。
+  - **Vulkan**（既定）：GPUのドライバーに含まれているため、追加のインストールは不要です。
+  - **CUDA**：NVIDIAのGPU専用です。[CUDA Toolkit 12系](https://developer.nvidia.com/cuda-downloads)が必要です。
+  - **CPU**：とても遅いため、おすすめしません。
 
-# コミュニティ
+### いい感じ変換
 
-## 開発を支援する
-- [GitHub Sponsors (Miwa)](https://github.com/sponsors/ensan-hcl): 変換エンジンの開発者
-- [Patreon (fkunn1326)](https://www.patreon.com/c/fkunn1326): Windowsに移植した人
+OpenAI互換のChat Completions APIを使って、入力中の文字を言い換えた候補を作ります（既定は無効）。
+
+- 設定アプリで、エンドポイント・モデル・APIキー・変換の指示・タイムアウト（1〜60秒、既定は10秒）を設定します。
+- APIと通信するのは、入力中にF5を押したときだけです。候補は最大5件表示します。
+- 結果を待っている間も入力を続けられます。待っている間に入力が変わったり別のアプリに移ったりすると、その結果は表示しません。F5を続けて押すと、新しい要求が前の要求に置き換わります。
+- エンドポイントにはHTTPSが必要です。HTTPは、ループバックアドレス（`localhost`、`127.0.0.1`、`[::1]`など）だけで使えます。
+- APIキーは設定ファイルにそのまま保存されます。設定ファイルを人に渡さないでください。
+
+## 設定
+
+設定アプリには「全般」「外観」「ユーザー辞書」「Zenzai」のページがあります。設定は`%APPDATA%\Azookey\settings.json`に保存されます。
+
+- 不正な値の項目だけを既定値として読み込み、ほかの項目はそのまま使います。
+- ファイル自体を読み込めない場合、設定アプリはエラーを表示し、ファイルを上書きしません。変換エンジンとIMEは、読み込みに失敗しても既定値を覚えておかず、次に読み直します。
+- 保存した設定は、そのセッションの変換エンジンにすぐ伝わります。ほかのセッションでは、次に入力を始めたときに反映されます。Zenzaiのバックエンドの変更だけは、PCの再起動が必要です。
+
+## 仕組み
+
+| 部品 | ソース | 役割 |
+|---|---|---|
+| `azookey_windows.dll` | `crates/client` | TSFのテキストサービスです。入力するアプリに読み込まれます（64ビット版と32ビット版）。 |
+| `azookey-server.exe` | `crates/server`、`server-swift` | 変換エンジンです。AzooKeyKanaKanjiConverterをSwiftから呼び出します。 |
+| `ui.exe` | `crates/ui` | 候補ウィンドウと入力モードの表示です（WebView2）。 |
+| `launcher.exe` | `crates/launcher` | 変換エンジンと候補ウィンドウを起動し、終了したら起動し直します。Zenzaiのバックエンドもここで選びます。 |
+| 設定アプリ | `frontend` | Tauriで作った設定画面です。 |
+| — | `crates/shared` | 設定の読み書きと、プロセス間通信の定義です。 |
+
+IMEは、変換エンジンや候補ウィンドウと、名前付きパイプ上のgRPCで通信します。パイプはログオンセッションごとに分かれており、セッションごとに変換エンジンと候補ウィンドウが1つずつ動きます。
+
+| 場所 | 内容 |
+|---|---|
+| `%APPDATA%\Azookey\settings.json` | 設定とユーザー辞書 |
+| `%APPDATA%\Azookey\LearningMemory` | 学習データ |
+| `%LOCALAPPDATA%\Azookey\WebView2\Session<番号>` | 候補ウィンドウのWebView2のデータ（セッションごと） |
+| `%LOCALAPPDATA%\Azookey\logs` | デバッグビルドのIMEのトレースログ |
+
+## コミュニティ
+
+### 開発を支援する
+
+- [GitHub Sponsors (Miwa)](https://github.com/sponsors/ensan-hcl)：変換エンジンの開発者
+- [Patreon (fkunn1326)](https://www.patreon.com/c/fkunn1326)：Windowsに移植した人
 
 ## 開発に参加する
 
-### 開発環境のセットアップ
+### 必要なもの
 
-- [Rust](https://www.rust-lang.org/tools/install) (1.89以上)
-- [Swift for Windows](https://www.swift.org/install/windows/) (Swift 6.3.3。CIと同じバージョンです。Swift 6.0系ではC++相互運用を含むビルドが現在のMSVC標準ライブラリに対応していません)
-- [protoc](https://protobuf.dev/installation/) 
-- [node.js](https://nodejs.org/en/download/)
-- [inno setup](https://jrsoftware.org/isinfo.php) (6.4以上)
+- [Rust](https://www.rust-lang.org/tools/install)（1.89以上）と、32ビット版のDLL用のターゲット（`rustup target add i686-pc-windows-msvc`）
+- [Swift for Windows](https://www.swift.org/install/windows/) 6.3.3（CIと同じバージョンです）
+  - Swift 6.0系では、C++相互運用を含むビルドが今のMSVCの標準ライブラリに対応していません。
+  - Swift 6.3.3のClang 21は、Visual Studio 2026（MSVC 14.52）の標準ライブラリを使えません。Visual Studio 2022（MSVC 14.44）を使ってください。
+- [protoc](https://protobuf.dev/installation/)
+- [Node.js](https://nodejs.org/en/download/)
+- [Inno Setup](https://jrsoftware.org/isinfo.php)（6.4以上）
+- [cargo-make](https://github.com/sagiegurari/cargo-make)（`cargo install --force cargo-make`）
 
-### ビルド
+### ソースと素材の取得
 
-#### リポジトリのクローン
+サブモジュールも必要なため、`--recursive`を付けてクローンします。
+
 ```
 git clone https://github.com/fkunn1326/azooKey-Windows --recursive
 ```
-`--recursive`オプションを付けて、サブモジュールも一緒にクローンしてください。
 
-#### cargo-makeのインストール
-```
-cargo install --force cargo-make
+ビルドの前に、設定アプリの依存パッケージと、llama.cppのビルド済みバイナリ・Zenzaiのモデルを用意します。CIと同じものを、リポジトリの直下で次のように取得できます（PowerShell）。
+
+```powershell
+cd frontend; npm ci; cd ..
+
+$base = "https://github.com/fkunn1326/llama.cpp/releases/download/b4846"
+$zips = @{
+  "llama_cpu"    = "llama-b4846-bin-win-avx-x64.zip"
+  "llama_cuda"   = "llama-b4846-bin-win-cuda-cu12.4-x64.zip"
+  "llama_vulkan" = "llama-b4846-bin-win-vulkan-x64.zip"
+}
+foreach ($dir in $zips.Keys) {
+  Invoke-WebRequest "$base/$($zips[$dir])" -OutFile "$env:TEMP\llama.zip"
+  Expand-Archive "$env:TEMP\llama.zip" -DestinationPath $dir -Force
+}
+Copy-Item llama_cpu\llama.lib server-swift\
+
+Invoke-WebRequest "https://huggingface.co/Miwa-Keita/zenz-v3-small-gguf/resolve/main/ggml-model-Q5_K_M.gguf" -OutFile zenz.gguf
 ```
 
-#### ビルド
-```
-cargo make build [--debug/--release]
-```
-`--debug`オプションを付けるとデバッグビルド、`--release`オプションを付けるとリリースビルドになります。必ずどちらかを指定してください。
+Swiftのテストを動かすときは、`llama_cpu`をPATHに加えてください。
 
-`build`フォルダーが作成され、ビルドされた実行ファイルが格納されます。
+### ビルド
 
-`launcher.exe`を管理者権限で実行すると、azookeyの変換エンジンと候補ウィンドウが起動します。launcherはこれらが終了すると自動で再起動するため、止める場合は先に`launcher.exe`を終了してください。launcherは1つのセッションにつき1つだけ動作します。管理者権限なしで実行した場合、候補ウィンドウはUIAccessなしで動作するため、管理者権限で動くアプリなどの上には表示されません。
-
-また、IMEを登録する際は以下のように`regsvr32.exe`を使用して登録する必要があります。
-```c
-regsvr32.exe "path/to/build/azookey_windows.dll" /s
-regsvr32.exe "path/to/build/x86/azookey_windows.dll" /s
 ```
-逆に登録を解除する場合は`/u`オプションを付けて実行してください。
+cargo make build --release
+cargo make build --debug
+```
+
+`--release`か`--debug`のどちらかを必ず付けてください。次の順に実行します。
+
+1. `cargo fmt`
+2. 変換エンジン（Swift）のビルド
+3. Rustのビルド（x64のworkspaceと、x86のIME）
+4. 設定アプリのビルド
+5. `build`フォルダーへのコピー
+6. インストーラーの作成
+
+できあがったファイルは`build`フォルダーに入ります。インストーラーは`build\azookey-setup.exe`です。
+
+### 手元で動かす
+
+`launcher.exe`を管理者権限で実行すると、変換エンジンと候補ウィンドウが起動します。
+
+- launcherは、これらが終了すると起動し直します（失敗が続くと、最大60秒まで間隔を空けます）。止めるときは、先に`launcher.exe`を終了してください。
+- launcherは1つのセッションにつき1つだけ動きます。
+- 管理者権限なしで実行すると、候補ウィンドウはUIAccessなしで動きます。そのため、管理者権限で動くアプリなどの上には表示されません。
+
+IMEは`regsvr32.exe`で登録します。登録を解除するときは`/u`を付けて実行してください。
+
+```
+regsvr32.exe "path\to\build\azookey_windows.dll" /s
+regsvr32.exe "path\to\build\x86\azookey_windows.dll" /s
+```
 
 #### 開発時のヒント
-- 開発は仮想マシンまたは専用のPCで行うことを推奨します。IMEがクラッシュするとWindowsがフリーズする可能性があります。
-- IMEを解除する際、IMEを使用中のアプリケーション（メモ帳など）を終了しないと、解除できないことがあります。
-- デバッグビルドのIMEは`%LOCALAPPDATA%\Azookey\logs`にトレースログを出力します。Chromeのトレースビューアーで開けます。
 
-#### テスト
-CIでは、ビルドしたIMEのDLLを`azookey-tsf-test`がアプリと同じようにTSF経由で読み込み、キー入力に対して文書に表示される内容を確認します。IMEがクラッシュした場合もテストは失敗します。
+- 開発は、仮想マシンか専用のPCで行うことをおすすめします。IMEがクラッシュすると、Windowsが固まることがあります。
+- IMEを使っているアプリ（メモ帳など）を終了しないと、登録を解除できないことがあります。
+- デバッグビルドのIMEは、`%LOCALAPPDATA%\Azookey\logs`にトレースログを出力します。Chromeのトレースビューアーで開けます。
 
-手元で実行する場合は、DLLを登録して`launcher.exe`を起動してから、DLLと同じビット数のテストを実行してください。テスト用のウィンドウがキーボードフォーカスを取るため、実行中はPCを操作しないでください。
+### テスト
+
+どれもWindowsで実行します。
+
+| テスト | コマンド |
+|---|---|
+| Rustの単体テスト | `cargo test --locked -p shared -p azookey-server -p azookey-windows --lib`<br>`cargo test --locked -p ui -p launcher` |
+| Swiftの単体テスト | `swift test --package-path server-swift` |
+| 設定アプリの型チェックとビルド | `cd frontend; npm run build` |
+| スモークテスト | `target\release\azookey-smoke.exe --start <buildフォルダー>` |
+| TSFテスト | 下記を参照 |
+
+スモークテストは、`launcher.exe`を起動してから、IMEと同じ名前付きパイプで変換エンジンと候補ウィンドウを操作し、応答と遅延を確かめます。変換エンジンの状態を書き換えるため、仮想マシンなど使い捨ての環境で実行してください。
+
+#### TSFテスト
+
+`azookey-tsf-test`は、アプリと同じようにIMEのDLLをTSF経由で読み込み、キーを送って文書に表示される内容を確かめます。IMEがクラッシュした場合もテストは失敗します。
+
+手元で実行するときは、DLLを登録して`launcher.exe`を起動してから、DLLと同じビット数のテストを実行してください。テスト用のウィンドウがキーボードフォーカスを取るため、実行中はPCを操作しないでください。
+
 ```
 cargo build --release -p tsf-test
-target\release\azookey-tsf-test.exe --expect-dll "path/to/build/azookey_windows.dll"
+target\release\azookey-tsf-test.exe --expect-dll "path\to\build\azookey_windows.dll"
 
 cargo build --release -p tsf-test --target i686-pc-windows-msvc
-target\i686-pc-windows-msvc\release\azookey-tsf-test.exe --expect-dll "path/to/build/x86/azookey_windows.dll"
+target\i686-pc-windows-msvc\release\azookey-tsf-test.exe --expect-dll "path\to\build\x86\azookey_windows.dll"
 ```
 
-CIは単体テストとTSFテストのカバレッジを計測します。結果はジョブのサマリーと成果物`coverage`（HTML、lcov、デバッグビルドのIMEのトレースログ）で確認できます。変換エンジン（`azookey-server`）と候補ウィンドウ（`ui.exe`）はリリースビルドのまま動かすため、これらのプロセス内で実行されるコードは計測されません。
+#### CI
 
-# 関連
+- **validate**：単体テスト、設定アプリの型チェックとビルド、workspace全体の`cargo check`を実行します。
+- **build**：
+  - Swiftのテストのあと、`cargo make build --release`でインストーラーまで作ります。
+  - 読み取り専用のフォルダーに置いたビルドで、スモークテストを実行します。
+  - x64版とx86版のIMEで、TSFテストを実行します。
+  - 最後に、単体テストとTSFテストのカバレッジを計測します。
 
-- [azooKey/azooKey](https://github.com/azooKey/azooKey): iOS / iPadOS向けの日本語キーボードアプリ
-- [7ka-Hiira/fcitx5-hazkey](https://github.com/7ka-Hiira/fcitx5-hazkey): fcitx5向けのLinux版azooKey
-- [azooKey/AzookeyKanakanjiConverter](https://github.com/azooKey/AzooKeyKanaKanjiConverter): azooKeyの変換エンジン
+カバレッジは、ジョブのサマリーと成果物`coverage`で確認できます。成果物には、HTML、lcov、デバッグビルドのIMEのトレースログが入っています。変換エンジン（`azookey-server`）と候補ウィンドウ（`ui.exe`）はリリースビルドのまま動かすため、これらのプロセスで実行されるコードは計測されません。
 
-# 参考
+## 関連
+
+- [azooKey/azooKey](https://github.com/azooKey/azooKey)：iOS / iPadOS向けの日本語キーボードアプリ
+- [7ka-Hiira/fcitx5-hazkey](https://github.com/7ka-Hiira/fcitx5-hazkey)：fcitx5向けのLinux版azooKey
+- [azooKey/AzooKeyKanaKanjiConverter](https://github.com/azooKey/AzooKeyKanaKanjiConverter)：azooKeyの変換エンジン
+
+## 参考
+
 本プロジェクトの開発にあたり、以下のリソースを参考にしました。ありがとうございます！
+
 - [OMAMA-Taioan/khiin-rs](https://github.com/OMAMA-Taioan/khiin-rs/tree/master/windows)
 - [google/mozc](https://github.com/google/mozc/tree/master/src/win32/tip)
 - [microsoft/Windows-classic-samples](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/Win7Samples/winui/input/tsf/textservice)

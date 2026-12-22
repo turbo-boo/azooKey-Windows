@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::{bail, ensure, Context as _, Result};
 use windows::{
-    core::{w, Interface, GUID, HSTRING, VARIANT},
+    core::{w, Interface, GUID, HSTRING, PCWSTR, VARIANT},
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
         System::{
@@ -41,9 +41,9 @@ use windows::{
                 TF_PROFILETYPE_INPUTPROCESSOR,
             },
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, RegisterClassW,
-                SetForegroundWindow, ShowWindow, TranslateMessage, MSG, PM_REMOVE, SW_SHOW,
-                WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, IsWindowVisible,
+                PeekMessageW, RegisterClassW, SetForegroundWindow, ShowWindow, TranslateMessage,
+                MSG, PM_REMOVE, SW_SHOW, WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
             },
         },
     },
@@ -364,6 +364,33 @@ fn down_moves_within_the_live_candidates(host: &Host) -> Result<()> {
     let back = doc.after(&before);
     ensure!(back == first, "Up after Down shows {back:?}, not the first candidate {first:?}");
     host.press(VK_ESCAPE, "Escape")?;
+    ensure!(doc.text() == before, "Escape left {:?}", doc.after(&before));
+    Ok(())
+}
+
+/// Whether ui.exe shows its candidate window.
+fn candidate_window_visible() -> bool {
+    unsafe { FindWindowW(PCWSTR::null(), w!("CandidateList")) }
+        .is_ok_and(|window| unsafe { IsWindowVisible(window) }.as_bool())
+}
+
+/// The live candidates show up in ui.exe's candidate window, which the IME
+/// updates from a thread of its own, stay there while composing, and go
+/// when the composition ends.
+fn the_candidate_window_shows_the_live_candidates(host: &Host) -> Result<()> {
+    let doc = &host.first;
+    let before = doc.text();
+    host.type_romaji("kanji")?;
+    let shown = wait_until(ASYNC_DEADLINE, || Ok(candidate_window_visible()))?;
+    pump(Duration::from_millis(500));
+    let stayed = candidate_window_visible();
+    host.press(VK_ESCAPE, "Escape")?;
+    ensure!(shown, "the candidate window did not show the live candidates");
+    ensure!(stayed, "the candidate window was hidden again while composing");
+    ensure!(
+        wait_until(ASYNC_DEADLINE, || Ok(!candidate_window_visible()))?,
+        "the candidate window stayed after Escape"
+    );
     ensure!(doc.text() == before, "Escape left {:?}", doc.after(&before));
     Ok(())
 }
@@ -818,13 +845,17 @@ fn main() -> ExitCode {
         }
     };
 
-    let scenarios: [(&str, fn(&Host) -> Result<()>); 14] = [
+    let scenarios: [(&str, fn(&Host) -> Result<()>); 15] = [
         ("Kana mode", |host| host.press(VK_IME_ON, "VK_IME_ON")),
         ("last Backspace ends the composition", last_backspace_ends_the_composition),
         ("Escape cancels", escape_cancels),
         ("Space converts and Enter commits", space_converts_and_enter_commits),
         ("Enter commits what is shown", enter_commits_what_is_shown),
         ("Down moves within the live candidates", down_moves_within_the_live_candidates),
+        (
+            "the candidate window shows the live candidates",
+            the_candidate_window_shows_the_live_candidates,
+        ),
         ("F6 to F10 show the input as kana and Latin", function_keys_show_the_input_as_kana_and_latin),
         ("typing after a conversion commits it", typing_after_a_conversion_commits_it),
         ("digits start a composition", digits_start_a_composition),

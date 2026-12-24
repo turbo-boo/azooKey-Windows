@@ -1,74 +1,6 @@
-use anyhow::{Context as _, Result};
-use tao::{
-    event_loop::{EventLoop, EventLoopProxy},
-    platform::windows::{WindowBuilderExtWindows, WindowExtWindows},
-    window::{Window, WindowBuilder},
-};
-use windows::Win32::{
-    Foundation::HWND,
-    UI::WindowsAndMessaging::{
-        SetWindowLongW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
-    },
-};
-use wry::{WebContext, WebView, WebViewBuilder};
+use wry::WebView;
 
-use crate::UserEvent;
-
-pub fn create_indicator_window(event_loop: &EventLoop<UserEvent>) -> Result<Window> {
-    let window = WindowBuilder::new()
-        .with_decorations(false)
-        .with_title("Indicator")
-        .with_focused(false)
-        // Shown only for a moment after the input mode changes.
-        .with_visible(false)
-        .with_undecorated_shadow(false)
-        .with_transparent(true)
-        .build(&event_loop)
-        .context("Failed to create window")?;
-
-    let hwnd = window.hwnd() as *mut std::ffi::c_void;
-
-    // set extended window style
-    // https://docs.microsoft.com/en-us/windows/win32/winmsg/extended-window-styles
-    // https://docs.microsoft.com/en-us/windows/win32/winmsg/window-styles
-    unsafe {
-        let exnewstyle = WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOPMOST.0;
-        SetWindowLongW(HWND(hwnd), GWL_EXSTYLE, exnewstyle as i32);
-
-        let style = WS_POPUP.0;
-        SetWindowLongW(HWND(hwnd), GWL_STYLE, style as i32);
-
-        // Style changes take effect only after SWP_FRAMECHANGED.
-        let _ = SetWindowPos(
-            HWND(hwnd),
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    };
-
-    Ok(window)
-}
-
-pub fn create_indicator_webview(
-    window: &Window,
-    web_context: &mut WebContext,
-    proxy: EventLoopProxy<UserEvent>,
-) -> Result<WebView> {
-    let webview = WebViewBuilder::with_web_context(web_context)
-        .with_transparent(true)
-        .with_ipc_handler(move |message| {
-            if message.body() == "ready" {
-                let _ = proxy.send_event(UserEvent::IndicatorPageReady);
-            }
-        })
-        .with_html(
-            r##"
+pub const HTML: &str = r##"
         <html>
             <head>
                 <style>
@@ -133,13 +65,7 @@ pub fn create_indicator_webview(
                     あ
                 </main>
             </body>
-        </html>"##,
-        )
-        .build(&window)
-        .context("Failed to create webview")?;
-
-    Ok(webview)
-}
+        </html>"##;
 
 /// Script that shows `mode` in the indicator. The mode string arrives over IPC,
 /// so it is passed as a JSON string literal and cannot inject script.

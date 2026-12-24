@@ -5,22 +5,25 @@ use azookey_server::TonicNamedPipeServer;
 use ipc::{WindowAction, WindowController, WindowService};
 use shared::{proto::window_service_server::WindowServiceServer, AppConfig};
 use tao::dpi::PhysicalSize;
-use tao::platform::windows::{EventLoopBuilderExtWindows, WindowExtWindows};
+use tao::platform::windows::{
+    EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows,
+};
 use tao::{
     event::{Event, StartCause, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    window::Window,
+    event_loop::{ControlFlow, EventLoop, EventLoopBuilder},
+    window::{Window, WindowBuilder},
 };
 use tokio::sync::mpsc;
 use tonic::transport::Server;
 use uiaccess::run_with_uiaccess;
 use utils::{monitor_work_area, place_at_caret, Placement};
-use windows::Win32::UI::WindowsAndMessaging::{
-    SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE,
-};
 use windows::Win32::{
     Foundation::{HWND, RECT},
-    UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE},
+    UI::WindowsAndMessaging::{
+        IsWindowVisible, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE,
+        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    },
 };
 
 pub mod candidate;
@@ -93,6 +96,36 @@ impl WindowLayout {
     }
 }
 
+fn create_popup(event_loop: &EventLoop<UserEvent>, title: &str) -> anyhow::Result<Window> {
+    let window = WindowBuilder::new()
+        .with_decorations(false)
+        .with_title(title)
+        .with_focused(false)
+        .with_visible(false)
+        .with_undecorated_shadow(false)
+        .with_transparent(true)
+        .build(event_loop)
+        .with_context(|| format!("Failed to create {title}"))?;
+
+    let hwnd = HWND(window.hwnd() as *mut std::ffi::c_void);
+    unsafe {
+        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST;
+        SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style.0 as i32);
+        SetWindowLongW(hwnd, GWL_STYLE, WS_POPUP.0 as i32);
+        // Apply the cached frame styles before WebView2 sizes its child windows.
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )?;
+    }
+    Ok(window)
+}
+
 /// The WebView2 user data folder. WebView2 cannot share one between logon
 /// sessions, and every session of the user runs its own ui.exe, so each
 /// gets a folder of its own.
@@ -157,39 +190,28 @@ async fn run() -> anyhow::Result<()> {
     // executable, which is not writable under Program Files.
     let mut web_context = wry::WebContext::new(Some(webview_data_directory()));
 
-    let proxy_clone = event_loop_proxy.clone();
-    let candidate_window = candidate::create_candidate_window(&event_loop)?;
-    let candidate_webview_builder = candidate::create_candidate_webview(&mut web_context)?;
-    let candidate_webview = candidate_webview_builder
-        .with_devtools(cfg!(debug_assertions))
-        .with_ipc_handler(move |message| {
-            if let Ok(message) = serde_json::from_str::<serde_json::Value>(message.body()) {
-                if let Some(type_value) = message.get("type") {
-                    if type_value == "resize" {
-                        if let Some(height) = message.get("height") {
-                            let height = height.as_f64().unwrap_or(0.0);
-                            proxy_clone
-                                .send_event(UserEvent::UpdateHeight(height as i32))
-                                .unwrap();
-                        }
-                    } else if type_value == "ready" {
-                        proxy_clone
-                            .send_event(UserEvent::CandidatePageReady)
-                            .unwrap();
-                    }
-                }
-            }
-        })
-        .build(&candidate_window)?;
+    let candidate_window = create_popup(&event_loop, "CandidateList")?;
+    let mut candidate_webview = Some(compositor::create_view(
+        &candidate_window,
+        &mut web_context,
+        event_loop_proxy.clone(),
+        candidate::HTML,
+    )?);
     let mut candidate_theme = candidate::ThemeState::default();
+    // Replay the current state after switching pages on a shared WebView.
+    let mut candidate_list: Option<String> = None;
+    let mut candidate_selection: Option<i32> = None;
+    let mut content_check = compositor::ContentCheck::default();
 
-    let indicator_window = indicator::create_indicator_window(&event_loop)?;
-    let indicator_webview = indicator::create_indicator_webview(
+    let indicator_window = create_popup(&event_loop, "Indicator")?;
+    let mut indicator_webview = Some(compositor::create_view(
         &indicator_window,
         &mut web_context,
         event_loop_proxy.clone(),
-    )?;
+        indicator::HTML,
+    )?);
     let mut indicator_theme = indicator::IndicatorTheme::default();
+    let mut input_mode: Option<String> = None;
 
     // handle window actions
     let proxy_clone = event_loop_proxy.clone();
@@ -308,25 +330,50 @@ async fn run() -> anyhow::Result<()> {
                     indicator_layout.apply(caret, &indicator_window);
                 }
                 UserEvent::CandidatePageReady => {
-                    candidate_theme.forget_applied();
-                    candidate_theme.apply(&candidate_webview, &AppConfig::read_cached().theme);
+                    if let Some(webview) = &candidate_webview {
+                        candidate_theme.forget_applied();
+                        candidate_theme.apply(webview, &AppConfig::read_cached().theme);
+                        if let Some(list) = &candidate_list {
+                            webview
+                                .evaluate_script(&format!("updateCandidates({list})"))
+                                .unwrap();
+                        }
+                        if let Some(index) = candidate_selection {
+                            webview
+                                .evaluate_script(&format!("updateSelection({index})"))
+                                .unwrap();
+                        }
+                    }
                 }
                 UserEvent::IndicatorPageReady => {
-                    indicator_theme.forget_applied();
-                    indicator_theme.apply(&indicator_webview, &AppConfig::read_cached().theme.mode);
+                    if let Some(view) = &indicator_webview {
+                        indicator_theme.forget_applied();
+                        indicator_theme.apply(view, &AppConfig::read_cached().theme.mode);
+                        if let Some(script) = &input_mode {
+                            view.evaluate_script(script).unwrap();
+                        }
+                    }
                 }
                 UserEvent::WindowAction(action) => {
                     match action {
                         WindowAction::Show => {
-                            candidate_theme
-                                .apply(&candidate_webview, &AppConfig::read_cached().theme);
-
-                            // if mode indicator is already shown, hide it
                             indicator_hide_at = None;
                             let _ = unsafe {
                                 ShowWindow(HWND(indicator_hwnd as *mut std::ffi::c_void), SW_HIDE)
                             };
-
+                            if let Some(webview) = &candidate_webview {
+                                candidate_theme.apply(webview, &AppConfig::read_cached().theme);
+                                if indicator_webview.is_some() {
+                                    content_check.show(Instant::now());
+                                }
+                            } else if let Err(error) = compositor::transfer(
+                                &mut indicator_webview,
+                                &mut candidate_webview,
+                                &candidate_window,
+                                candidate::HTML,
+                            ) {
+                                eprintln!("Cannot show candidates: {error}");
+                            }
                             let _ = unsafe {
                                 ShowWindow(
                                     HWND(candidate_window.hwnd() as *mut std::ffi::c_void),
@@ -341,6 +388,7 @@ async fn run() -> anyhow::Result<()> {
                                     SW_HIDE,
                                 )
                             };
+                            content_check.hide();
                         }
                         WindowAction::SetPosition {
                             top,
@@ -374,21 +422,42 @@ async fn run() -> anyhow::Result<()> {
                             // Apply right away: re-posting it would put it
                             // behind a Show that is already queued, and the
                             // window would appear with the previous list.
-                            candidate_webview
-                                .evaluate_script(&format!("updateCandidates({})", candidates))
-                                .unwrap();
+                            if let Some(webview) = &candidate_webview {
+                                webview
+                                    .evaluate_script(&format!("updateCandidates({})", candidates))
+                                    .unwrap();
+                            }
+                            candidate_list = Some(candidates);
                         }
                         WindowAction::SetSelection { index } => {
-                            candidate_webview
-                                .evaluate_script(&format!("updateSelection({})", index))
-                                .unwrap();
+                            if let Some(webview) = &candidate_webview {
+                                webview
+                                    .evaluate_script(&format!("updateSelection({})", index))
+                                    .unwrap();
+                            }
+                            candidate_selection = Some(index);
                         }
                         WindowAction::SetInputMode(input_method) => {
-                            indicator_webview
-                                .evaluate_script(&indicator::input_mode_script(&input_method))
-                                .unwrap();
-                            indicator_theme
-                                .apply(&indicator_webview, &AppConfig::read_cached().theme.mode);
+                            let script = indicator::input_mode_script(&input_method);
+                            if let Some(view) = &indicator_webview {
+                                view.evaluate_script(&script).unwrap();
+                                indicator_theme.apply(view, &AppConfig::read_cached().theme.mode);
+                            } else {
+                                let hwnd = HWND(candidate_window.hwnd() as *mut std::ffi::c_void);
+                                if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                                    return;
+                                }
+                                if let Err(error) = compositor::transfer(
+                                    &mut candidate_webview,
+                                    &mut indicator_webview,
+                                    &indicator_window,
+                                    indicator::HTML,
+                                ) {
+                                    eprintln!("Cannot show input mode: {error}");
+                                    return;
+                                }
+                            }
+                            input_mode = Some(script);
                             indicator_layout.apply(caret, &indicator_window);
                             let _ = unsafe {
                                 ShowWindow(
@@ -411,7 +480,28 @@ async fn run() -> anyhow::Result<()> {
             indicator_hide_at = None;
             let _ = unsafe { ShowWindow(HWND(indicator_hwnd as *mut std::ffi::c_void), SW_HIDE) };
         }
-        *control_flow = match indicator_hide_at {
+        if content_check.should_share(
+            Instant::now(),
+            || compositor::has_content_window(HWND(candidate_window.hwnd() as _)),
+            || compositor::has_content_window(HWND(indicator_hwnd as _)),
+        ) {
+            indicator_hide_at = None;
+            let _ = unsafe { ShowWindow(HWND(indicator_hwnd as _), SW_HIDE) };
+            compositor::close_view(candidate_webview.take().unwrap());
+            if let Err(error) = compositor::transfer(
+                &mut indicator_webview,
+                &mut candidate_webview,
+                &candidate_window,
+                candidate::HTML,
+            ) {
+                eprintln!("Cannot move the working WebView to the candidate window: {error}");
+            }
+        }
+        *control_flow = match [indicator_hide_at, content_check.deadline]
+            .into_iter()
+            .flatten()
+            .min()
+        {
             Some(deadline) => ControlFlow::WaitUntil(deadline),
             None => ControlFlow::Wait,
         };

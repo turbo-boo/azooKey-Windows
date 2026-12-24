@@ -24,6 +24,7 @@ use windows::Win32::{
 };
 
 pub mod candidate;
+pub mod compositor;
 pub mod indicator;
 pub mod ipc;
 pub mod uiaccess;

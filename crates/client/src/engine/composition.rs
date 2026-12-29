@@ -6,7 +6,10 @@ use crate::{
         factory::{TextServiceFactory, TextServiceFactory_Impl},
     },
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 
 use super::{
     client_action::{ClientAction, SetSelectionType, SetTextType},
@@ -14,14 +17,17 @@ use super::{
     input_mode::InputMode,
     ipc_service::{
         cancel_magic_conversion, converter_budget, is_composition_lost,
-        magic_convert_in_background, Candidates, IPCService, PredictionCandidates,
+        magic_convert_in_background, IPCService,
     },
     state::IMEState,
     text_util::{to_half_katakana, to_katakana},
     user_action::{consume_translation, Function, Navigation},
     window,
 };
-use shared::AppConfig;
+use shared::{
+    proto::{ComposingText, PredictionSuggestion, Suggestion},
+    AppConfig,
+};
 use windows::core::{IUnknown, Interface};
 use windows::Win32::{
     Foundation::{LPARAM, WPARAM},
@@ -29,9 +35,7 @@ use windows::Win32::{
         Input::KeyboardAndMouse::{
             VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU,
         },
-        TextServices::{
-            ITfComposition, ITfCompositionSink_Impl, ITfContext, GUID_PROP_ATTRIBUTE,
-        },
+        TextServices::{ITfComposition, ITfCompositionSink_Impl, ITfContext, GUID_PROP_ATTRIBUTE},
     },
 };
 
@@ -57,7 +61,7 @@ pub struct Composition {
     pub corresponding_count: i32, // corresponding count of the preview
 
     pub selection_index: i32,
-    pub candidates: Candidates,
+    pub candidates: Arc<ComposingText>,
     pub should_learn_candidate: bool,
 
     pub state: CompositionState,
@@ -236,11 +240,11 @@ fn converter(ipc_service: &mut Option<IPCService>) -> Result<&mut IPCService> {
 fn adopt(
     composition_id: &mut Option<u64>,
     raw_input: &mut String,
-    mut candidates: Candidates,
-) -> Candidates {
+    mut candidates: ComposingText,
+) -> Arc<ComposingText> {
     *composition_id = Some(candidates.composition_id);
     *raw_input = std::mem::take(&mut candidates.input_text);
-    candidates
+    Arc::new(candidates)
 }
 
 /// Gives the converter this composition's input `raw_input` back as a new
@@ -269,8 +273,8 @@ fn edit_converter(
     composition_id: &mut Option<u64>,
     raw_input: &mut String,
     context: impl Fn() -> String,
-    mut edit: impl FnMut(&mut IPCService, u64) -> Result<Candidates>,
-) -> Result<Candidates> {
+    mut edit: impl FnMut(&mut IPCService, u64) -> Result<ComposingText>,
+) -> Result<Arc<ComposingText>> {
     let id = match *composition_id {
         Some(id) => id,
         None => restore_converter(ipc_service, composition_id, raw_input, &context)?,
@@ -295,7 +299,7 @@ fn append_to_converter(
     raw_input: &mut String,
     context: impl Fn() -> String,
     text: &str,
-) -> Result<Candidates> {
+) -> Result<Arc<ComposingText>> {
     if let Some(id) = *composition_id {
         match ipc_service.append_text(id, text.to_string()) {
             Ok(candidates) => return Ok(adopt(composition_id, raw_input, candidates)),
@@ -310,31 +314,17 @@ fn append_to_converter(
     Ok(adopt(composition_id, raw_input, candidates))
 }
 
-/// The candidate shown for a part of the composition: what the user saw,
-/// how many input units it stands for, and the converter's id for it.
-struct ShownCandidate {
-    text: String,
-    count: i32,
-    id: i32,
+fn shown_candidate(candidates: &ComposingText, index: i32) -> Option<&Suggestion> {
+    candidates.suggestions.get(usize::try_from(index).ok()?)
 }
 
-fn shown_candidate(candidates: &Candidates, index: i32) -> Option<ShownCandidate> {
-    let (text, _, count) = candidate_parts(candidates, index)?;
-    let id = *candidates.candidate_ids.get(usize::try_from(index).ok()?)?;
-    Some(ShownCandidate { text, count, id })
-}
-
-/// The id of the candidate in `candidates` that shows `shown`'s text for as
-/// many input units: the ids of a composition the converter lost do not
-/// apply to the one restored in its place.
-fn matching_candidate(candidates: &Candidates, shown: &ShownCandidate) -> Option<i32> {
-    (0..candidates.texts.len())
-        .filter_map(|index| i32::try_from(index).ok())
-        .find(|&index| {
-            candidate_parts(candidates, index)
-                .is_some_and(|(text, _, count)| text == shown.text && count == shown.count)
-        })
-        .and_then(|index| candidates.candidate_ids.get(index as usize).copied())
+/// A restored composition may use different ids for the same candidates.
+fn matching_candidate(candidates: &ComposingText, shown: &Suggestion) -> Option<i32> {
+    candidates
+        .suggestions
+        .iter()
+        .find(|s| s.text == shown.text && s.corresponding_count == shown.corresponding_count)
+        .map(|s| s.candidate_id)
         .filter(|id| *id >= 0)
 }
 
@@ -345,7 +335,7 @@ fn restore_candidate(
     composition_id: &mut Option<u64>,
     raw_input: &str,
     context: &dyn Fn() -> String,
-    shown: &ShownCandidate,
+    shown: &Suggestion,
 ) -> Result<(u64, Option<i32>)> {
     let id = restore_converter(ipc_service, composition_id, raw_input, context)?;
     let converted = ipc_service.request_conversion(id)?;
@@ -358,10 +348,10 @@ fn commit_to_converter(
     composition_id: &mut Option<u64>,
     raw_input: &str,
     context: impl Fn() -> String,
-    shown: &ShownCandidate,
+    shown: &Suggestion,
 ) -> Result<()> {
     if let Some(id) = *composition_id {
-        match ipc_service.commit_candidate(id, shown.id) {
+        match ipc_service.commit_candidate(id, shown.candidate_id) {
             Ok(()) => return Ok(()),
             Err(error) if is_composition_lost(&error) => {}
             Err(error) => return Err(error),
@@ -383,13 +373,13 @@ fn finish_converter(
     composition_id: &mut Option<u64>,
     raw_input: &str,
     context: impl Fn() -> String,
-    learnt: Option<&ShownCandidate>,
-) -> Result<PredictionCandidates> {
+    learnt: Option<&Suggestion>,
+) -> Result<Vec<PredictionSuggestion>> {
     let Some(shown) = learnt else {
-        return Ok(PredictionCandidates::default());
+        return Ok(Vec::new());
     };
     if let Some(id) = *composition_id {
-        match ipc_service.finish_composition(id, shown.id, true) {
+        match ipc_service.finish_composition(id, shown.candidate_id, true) {
             Ok(predictions) => return Ok(predictions),
             Err(error) if is_composition_lost(&error) => {}
             Err(error) => return Err(error),
@@ -403,29 +393,31 @@ fn finish_converter(
 /// the list already on screen, or ask for conversion. A list is shown only
 /// for converted candidates; one without a second candidate has nowhere to
 /// move, and conversion may find more.
-fn conversion_key_action(candidates: &Candidates) -> ClientAction {
-    if candidates.is_converted && candidates.texts.len() > 1 {
+fn conversion_key_action(candidates: &ComposingText) -> ClientAction {
+    if candidates.is_converted && candidates.suggestions.len() > 1 {
         ClientAction::SetSelection(SetSelectionType::Down)
     } else {
         ClientAction::RequestConversion
     }
 }
 
-fn candidate_is_learnable(candidates: &Candidates, index: usize) -> bool {
-    candidates.is_converted
-        && candidates
-            .candidate_ids
-            .get(index)
-            .is_some_and(|id| *id >= 0)
+fn candidate_is_learnable(candidates: &ComposingText, candidate: &Suggestion) -> bool {
+    candidates.is_converted && candidate.candidate_id >= 0
 }
 
-fn candidate_parts(candidates: &Candidates, index: i32) -> Option<(String, String, i32)> {
-    let index = usize::try_from(index).ok()?;
-    Some((
-        candidates.texts.get(index)?.clone(),
-        candidates.sub_texts.get(index)?.clone(),
-        *candidates.corresponding_count.get(index)?,
-    ))
+fn prediction_candidates(predictions: Vec<PredictionSuggestion>) -> Arc<ComposingText> {
+    Arc::new(ComposingText {
+        suggestions: predictions
+            .into_iter()
+            .map(|item| Suggestion {
+                text: item.text,
+                candidate_id: item.prediction_id,
+                ..Suggestion::default()
+            })
+            .collect(),
+        is_converted: true,
+        ..ComposingText::default()
+    })
 }
 
 /// What the composition shows after Backspace, given the fresh candidate list
@@ -440,13 +432,13 @@ struct RemovedTextView {
     show_candidates: bool,
 }
 
-fn view_after_remove(candidates: &Candidates) -> RemovedTextView {
-    match candidate_parts(candidates, 0) {
-        Some((text, sub_text, corresponding_count)) => RemovedTextView {
-            text,
-            sub_text,
-            corresponding_count,
-            learnable: candidate_is_learnable(candidates, 0),
+fn view_after_remove(candidates: &ComposingText) -> RemovedTextView {
+    match candidates.suggestions.first() {
+        Some(candidate) => RemovedTextView {
+            text: candidate.text.clone(),
+            sub_text: candidate.subtext.clone(),
+            corresponding_count: candidate.corresponding_count,
+            learnable: candidate_is_learnable(candidates, candidate),
             show_candidates: candidates.is_converted,
         },
         // the hiragana stands for the whole remaining input
@@ -517,9 +509,9 @@ impl TextServiceFactory {
         let candidates = &composition.candidates;
         if composition.state != CompositionState::None
             && candidates.is_converted
-            && !candidates.texts.is_empty()
+            && !candidates.suggestions.is_empty()
         {
-            window::show_candidates(candidates.texts.clone(), composition.selection_index);
+            window::show_candidates(candidates, composition.selection_index);
         }
         Ok(())
     }
@@ -596,8 +588,7 @@ impl TextServiceFactory {
             let text_service = self.borrow()?;
             let composition = text_service.borrow_composition()?;
             if elsewhere {
-                let none = Candidates::default();
-                (CompositionState::None, true, conversion_key_action(&none))
+                (CompositionState::None, true, ClientAction::RequestConversion)
             } else {
                 (
                     composition.state.clone(),
@@ -1093,7 +1084,7 @@ impl TextServiceFactory {
         let mut composition_id = composition.composition_id;
         let mut raw_hiragana = std::mem::take(&mut composition.raw_hiragana);
         let mut corresponding_count = composition.corresponding_count;
-        let mut candidates = std::mem::take(&mut composition.candidates);
+        let mut candidates = composition.candidates;
         let mut should_learn_candidate = composition.should_learn_candidate;
         let mut selection_index = composition.selection_index;
         let mut magic_request = pending_magic_request(&composition.magic_request, actions);
@@ -1144,7 +1135,7 @@ impl TextServiceFactory {
                         raw_input.clear();
                         composition_id = None;
                         raw_hiragana.clear();
-                        candidates = Candidates::default();
+                        candidates = Arc::default();
                         should_learn_candidate = false;
                         window::hide();
                     }
@@ -1161,7 +1152,7 @@ impl TextServiceFactory {
                         raw_input.clear();
                         composition_id = None;
                         raw_hiragana.clear();
-                        candidates = Candidates::default();
+                        candidates = Arc::default();
                         should_learn_candidate = false;
                         transition = CompositionState::None;
                         window::hide();
@@ -1179,31 +1170,26 @@ impl TextServiceFactory {
                             || self.preceding_text(&format!("{preview}{suffix}")),
                             &text,
                         )?;
-                        let hiragana = candidates.hiragana.clone();
-                        let Some((text, sub_text, count)) =
-                            candidate_parts(&candidates, selection_index)
-                        else {
+                        raw_hiragana.clone_from(&candidates.hiragana);
+                        let Some(candidate) = shown_candidate(&candidates, selection_index) else {
                             selection_index = 0;
                             corresponding_count = 0;
-                            preview = hiragana.clone();
+                            preview.clone_from(&raw_hiragana);
                             suffix.clear();
-                            raw_hiragana = hiragana;
                             should_learn_candidate = false;
                             self.set_text(&preview, "")?;
                             window::hide();
                             continue;
                         };
 
-                        corresponding_count = count;
-                        preview = text.clone();
-                        suffix = sub_text.clone();
-                        raw_hiragana = hiragana.clone();
-                        should_learn_candidate =
-                            candidate_is_learnable(&candidates, selection_index as usize);
+                        corresponding_count = candidate.corresponding_count;
+                        preview.clone_from(&candidate.text);
+                        suffix.clone_from(&candidate.subtext);
+                        should_learn_candidate = candidate_is_learnable(&candidates, candidate);
 
-                        self.set_text(&text, &sub_text)?;
+                        self.set_text(&preview, &suffix)?;
                         if candidates.is_converted {
-                            window::show_candidates(candidates.texts.clone(), selection_index);
+                            window::show_candidates(&candidates, selection_index);
                         } else {
                             window::hide();
                         }
@@ -1216,29 +1202,21 @@ impl TextServiceFactory {
                             || self.preceding_text(&format!("{preview}{suffix}")),
                             |ipc, id| ipc.request_conversion(id),
                         )?;
-                        if converted.texts.is_empty() {
-                            continue;
-                        }
-
-                        candidates = converted;
-                        selection_index = 0;
-                        let Some((text, sub_text, count)) = candidate_parts(&candidates, 0) else {
-                            window::hide();
+                        let Some(candidate) = converted.suggestions.first() else {
                             continue;
                         };
-                        corresponding_count = count;
-                        preview = text.clone();
-                        suffix = sub_text.clone();
-                        if !candidates.hiragana.is_empty() {
-                            raw_hiragana = candidates.hiragana.clone();
+                        selection_index = 0;
+                        corresponding_count = candidate.corresponding_count;
+                        preview.clone_from(&candidate.text);
+                        suffix.clone_from(&candidate.subtext);
+                        if !converted.hiragana.is_empty() {
+                            raw_hiragana.clone_from(&converted.hiragana);
                         }
-                        should_learn_candidate = candidates
-                            .candidate_ids
-                            .first()
-                            .is_some_and(|id| *id >= 0);
+                        should_learn_candidate = candidate_is_learnable(&converted, candidate);
+                        candidates = converted;
 
-                        self.set_text(&text, &sub_text)?;
-                        window::show_candidates(candidates.texts.clone(), 0);
+                        self.set_text(&preview, &suffix)?;
+                        window::show_candidates(&candidates, 0);
                         transition = CompositionState::Previewing;
                     }
                     ClientAction::CommitCandidate => {
@@ -1249,7 +1227,7 @@ impl TextServiceFactory {
                                     &mut composition_id,
                                     &raw_input,
                                     || self.preceding_text(&format!("{preview}{suffix}")),
-                                    &shown,
+                                    shown,
                                 )?;
                             }
                         }
@@ -1264,7 +1242,7 @@ impl TextServiceFactory {
                             &mut composition_id,
                             &raw_input,
                             || self.preceding_text(&format!("{preview}{suffix}")),
-                            learnt.as_ref(),
+                            learnt,
                         );
                         // what the user saw is committed even if it was not learnt
                         self.end_composition()?;
@@ -1280,73 +1258,52 @@ impl TextServiceFactory {
 
                         let predictions = finished.unwrap_or_else(|error| {
                             tracing::warn!("Failed to learn the committed candidate: {error:?}");
-                            PredictionCandidates::default()
+                            Vec::new()
                         });
-                        if predictions.texts.is_empty() {
-                            candidates = Candidates::default();
+                        if predictions.is_empty() {
+                            candidates = Arc::default();
                             transition = CompositionState::None;
                             window::hide();
                         } else {
-                            candidates = Candidates {
-                                texts: predictions.texts.clone(),
-                                sub_texts: vec![String::new(); predictions.texts.len()],
-                                hiragana: String::new(),
-                                corresponding_count: vec![0; predictions.texts.len()],
-                                candidate_ids: predictions.prediction_ids,
-                                is_converted: true,
-                                ..Candidates::default()
-                            };
-                            window::show_candidates(candidates.texts.clone(), 0);
+                            candidates = prediction_candidates(predictions);
+                            window::show_candidates(&candidates, 0);
                             transition = CompositionState::Selecting;
                         }
                     }
                     ClientAction::AcceptPrediction => {
-                        let Some(text) = candidates.texts.get(selection_index as usize).cloned() else {
-                            transition = CompositionState::None;
-                            window::hide();
-                            continue;
-                        };
-                        let Some(prediction_id) = candidates.candidate_ids.get(selection_index as usize).copied() else {
+                        let Some(prediction) = shown_candidate(&candidates, selection_index) else {
                             transition = CompositionState::None;
                             window::hide();
                             continue;
                         };
 
                         self.start_composition()?;
-                        self.set_text(&text, "")?;
+                        self.set_text(&prediction.text, "")?;
                         self.update_pos()?;
                         self.end_composition()?;
 
                         let committed =
-                            converter(&mut ipc_service)?.commit_prediction(prediction_id);
+                            converter(&mut ipc_service)?.commit_prediction(prediction.candidate_id);
                         let predictions = match committed {
                             Ok(predictions) => predictions,
                             Err(error) => {
                                 tracing::warn!("Failed to update post-composition predictions: {error:?}");
-                                candidates = Candidates::default();
+                                candidates = Arc::default();
                                 selection_index = 0;
                                 window::hide();
                                 transition = CompositionState::None;
                                 continue;
                             }
                         };
-                        if predictions.texts.is_empty() {
-                            candidates = Candidates::default();
+                        if predictions.is_empty() {
+                            candidates = Arc::default();
                             selection_index = 0;
                             window::hide();
                             transition = CompositionState::None;
                         } else {
-                            candidates = Candidates {
-                                texts: predictions.texts.clone(),
-                                sub_texts: vec![String::new(); predictions.texts.len()],
-                                hiragana: String::new(),
-                                corresponding_count: vec![0; predictions.texts.len()],
-                                candidate_ids: predictions.prediction_ids,
-                                is_converted: true,
-                                ..Candidates::default()
-                            };
+                            candidates = prediction_candidates(predictions);
                             selection_index = 0;
-                            window::show_candidates(candidates.texts.clone(), 0);
+                            window::show_candidates(&candidates, 0);
                             transition = CompositionState::Selecting;
                         }
                         preview.clear();
@@ -1359,7 +1316,7 @@ impl TextServiceFactory {
                     }
                     ClientAction::DismissPredictions => {
                         // the server forgets them when the next composition starts
-                        candidates = Candidates::default();
+                        candidates = Arc::default();
                         selection_index = 0;
                         preview.clear();
                         suffix.clear();
@@ -1398,24 +1355,26 @@ impl TextServiceFactory {
                         // The AI candidate replaces the whole composition, so it
                         // covers every input unit (not the number of kana).
                         let count = candidates.input_count;
-                        candidates = Candidates {
-                            texts: converted.clone(),
-                            sub_texts: vec![String::new(); converted.len()],
+                        candidates = Arc::new(ComposingText {
+                            suggestions: converted.iter().map(|text| Suggestion {
+                                text: text.clone(),
+                                subtext: String::new(),
+                                corresponding_count: count,
+                                candidate_id: -1,
+                            }).collect(),
                             hiragana: raw_hiragana.clone(),
-                            corresponding_count: vec![count; converted.len()],
-                            candidate_ids: vec![],
                             is_converted: true,
                             input_count: count,
                             composition_id: candidates.composition_id,
-                            ..Candidates::default()
-                        };
+                            ..ComposingText::default()
+                        });
                         selection_index = 0;
                         corresponding_count = count;
                         preview = converted.first().cloned().unwrap_or_default();
                         suffix.clear();
                         should_learn_candidate = false;
                         self.set_text(&preview, "")?;
-                        window::show_candidates(candidates.texts.clone(), 0);
+                        window::show_candidates(&candidates, 0);
                     }
                     ClientAction::RemoveText => {
                         // The converter may rewrite romaji it keeps into kana
@@ -1444,7 +1403,7 @@ impl TextServiceFactory {
                             raw_input.clear();
                             composition_id = None;
                             raw_hiragana.clear();
-                            candidates = Candidates::default();
+                            candidates = Arc::default();
                             should_learn_candidate = false;
                             transition = CompositionState::None;
                             window::hide();
@@ -1463,7 +1422,7 @@ impl TextServiceFactory {
 
                         self.set_text(&preview, &suffix)?;
                         if view.show_candidates {
-                            window::show_candidates(candidates.texts.clone(), selection_index);
+                            window::show_candidates(&candidates, selection_index);
                         } else {
                             window::hide();
                         }
@@ -1511,7 +1470,7 @@ impl TextServiceFactory {
                     }
                     ClientAction::SetSelection(selection) => {
                         let Some(next_index) =
-                            next_selection_index(candidates.texts.len(), selection_index, selection)
+                            next_selection_index(candidates.suggestions.len(), selection_index, selection)
                         else {
                             selection_index = 0;
                             should_learn_candidate = false;
@@ -1522,25 +1481,20 @@ impl TextServiceFactory {
 
                         // the whole list: the window may have been hidden or
                         // shown by another application since
-                        window::show_candidates(candidates.texts.clone(), selection_index);
+                        window::show_candidates(&candidates, selection_index);
                         if composition.state != CompositionState::Selecting {
-                            let Some((text, sub_text, count)) =
-                                candidate_parts(&candidates, selection_index)
-                            else {
+                            let Some(candidate) = shown_candidate(&candidates, selection_index) else {
                                 should_learn_candidate = false;
                                 window::hide();
                                 continue;
                             };
-                            let hiragana = candidates.hiragana.clone();
-                            corresponding_count = count;
+                            corresponding_count = candidate.corresponding_count;
+                            preview.clone_from(&candidate.text);
+                            suffix.clone_from(&candidate.subtext);
+                            raw_hiragana.clone_from(&candidates.hiragana);
+                            should_learn_candidate = candidate_is_learnable(&candidates, candidate);
 
-                            preview = text.clone();
-                            suffix = sub_text.clone();
-                            raw_hiragana = hiragana.clone();
-                            should_learn_candidate =
-                                candidate_is_learnable(&candidates, selection_index as usize);
-
-                            self.set_text(&text, &sub_text)?;
+                            self.set_text(&preview, &suffix)?;
                         }
                     }
                     ClientAction::ShrinkText(text) => {
@@ -1568,36 +1522,30 @@ impl TextServiceFactory {
                         };
                         selection_index = 0;
 
-                        let hiragana = candidates.hiragana.clone();
-                        let Some((text, sub_text, count)) =
-                            candidate_parts(&candidates, selection_index)
-                        else {
+                        raw_hiragana.clone_from(&candidates.hiragana);
+                        let Some(candidate) = candidates.suggestions.first() else {
                             corresponding_count = 0;
-                            let remaining = hiragana.clone();
-                            self.shift_start(&preview, &remaining)?;
-                            preview = remaining;
+                            self.shift_start(&preview, &raw_hiragana)?;
+                            preview.clone_from(&raw_hiragana);
                             let ipc = converter(&mut ipc_service)?;
                             self.send_context(ipc, &mut composition_id, &preview);
                             suffix.clear();
-                            raw_hiragana = hiragana;
                             should_learn_candidate = false;
                             window::hide();
                             transition = CompositionState::Composing;
                             continue;
                         };
-                        self.shift_start(&preview, &text)?;
+                        self.shift_start(&preview, &candidate.text)?;
 
-                        corresponding_count = count;
-                        preview = text.clone();
+                        corresponding_count = candidate.corresponding_count;
+                        preview.clone_from(&candidate.text);
                         let ipc = converter(&mut ipc_service)?;
                         self.send_context(ipc, &mut composition_id, &preview);
-                        suffix = sub_text.clone();
-                        raw_hiragana = hiragana.clone();
-                        should_learn_candidate =
-                            candidate_is_learnable(&candidates, selection_index as usize);
+                        suffix.clone_from(&candidate.subtext);
+                        should_learn_candidate = candidate_is_learnable(&candidates, candidate);
 
                         if candidates.is_converted {
-                            window::show_candidates(candidates.texts.clone(), selection_index);
+                            window::show_candidates(&candidates, selection_index);
                         } else {
                             window::hide();
                         }
@@ -1679,32 +1627,42 @@ impl TextServiceFactory {
 #[cfg(test)]
 mod tests {
     use super::{
-        candidate_is_learnable, candidate_parts, conversion_key_action, is_alt_backquote_key,
+        candidate_is_learnable, conversion_key_action, is_alt_backquote_key,
         magic_result_is_current, matching_candidate, next_selection_index, pending_magic_request,
         shown_candidate, view_after_remove, Composition, CompositionState, MagicRequest,
     };
-    use crate::engine::{
-        client_action::{ClientAction, SetSelectionType},
-        ipc_service::Candidates,
-    };
+    use crate::engine::client_action::{ClientAction, SetSelectionType};
+    use shared::proto::{ComposingText, Suggestion};
     use windows::Win32::Foundation::{LPARAM, WPARAM};
+
+    fn candidates(items: &[(&str, i32, i32)]) -> ComposingText {
+        ComposingText {
+            suggestions: items
+                .iter()
+                .map(|&(text, corresponding_count, candidate_id)| Suggestion {
+                    text: text.to_string(),
+                    subtext: String::new(),
+                    corresponding_count,
+                    candidate_id,
+                })
+                .collect(),
+            is_converted: true,
+            ..ComposingText::default()
+        }
+    }
 
     #[test]
     fn conversion_key_moves_in_the_shown_list_or_converts() {
-        let shown = Candidates {
-            texts: vec!["本人".to_string(), "ほんにん".to_string()],
-            is_converted: true,
-            ..Candidates::default()
-        };
+        let shown = candidates(&[("本人", 4, 0), ("ほんにん", 4, 1)]);
         assert_eq!(
             conversion_key_action(&shown),
             ClientAction::SetSelection(SetSelectionType::Down)
         );
 
         // hiragana only (live conversion off, or after Backspace): no list
-        let hiragana = Candidates {
+        let hiragana = ComposingText {
             is_converted: false,
-            ..shown.clone()
+            ..shown
         };
         assert_eq!(
             conversion_key_action(&hiragana),
@@ -1712,11 +1670,7 @@ mod tests {
         );
 
         // a single candidate has no next one; conversion may find more
-        let single = Candidates {
-            texts: vec!["本人".to_string()],
-            is_converted: true,
-            ..Candidates::default()
-        };
+        let single = candidates(&[("本人", 4, 0)]);
         assert_eq!(
             conversion_key_action(&single),
             ClientAction::RequestConversion
@@ -1728,7 +1682,11 @@ mod tests {
         const ALT_CONTEXT: isize = 0x2000_0000;
         const BACKQUOTE_SCAN: isize = 0x29 << 16;
 
-        assert!(is_alt_backquote_key(WPARAM(0xC0), LPARAM(ALT_CONTEXT), false));
+        assert!(is_alt_backquote_key(
+            WPARAM(0xC0),
+            LPARAM(ALT_CONTEXT),
+            false
+        ));
         assert!(is_alt_backquote_key(
             WPARAM(0),
             LPARAM(ALT_CONTEXT | BACKQUOTE_SCAN),
@@ -1738,18 +1696,28 @@ mod tests {
     }
 
     #[test]
-    fn candidate_parts_rejects_missing_or_misaligned_candidates() {
-        let empty = Candidates::default();
-        assert!(candidate_parts(&empty, 0).is_none());
+    fn predictions_retain_their_server_ids_after_selection() {
+        let list = super::prediction_candidates(vec![
+            super::PredictionSuggestion {
+                text: "です".into(),
+                prediction_id: 7,
+            },
+            super::PredictionSuggestion {
+                text: "でした".into(),
+                prediction_id: 3,
+            },
+        ]);
+        let selected = shown_candidate(&list, 1).unwrap();
+        assert_eq!(selected.text, "でした");
+        assert_eq!(selected.candidate_id, 3);
+    }
 
-        let malformed = Candidates {
-            texts: vec!["候補".to_string()],
-            sub_texts: vec![],
-            corresponding_count: vec![1],
-            ..Candidates::default()
-        };
-        assert!(candidate_parts(&malformed, 0).is_none());
-        assert!(candidate_parts(&malformed, -1).is_none());
+    #[test]
+    fn invalid_selection_never_commits_a_different_candidate() {
+        let list = candidates(&[("候補", 1, 3)]);
+        assert!(shown_candidate(&list, -1).is_none());
+        assert!(shown_candidate(&list, 1).is_none());
+        assert!(shown_candidate(&ComposingText::default(), 0).is_none());
     }
 
     #[test]
@@ -1768,25 +1736,15 @@ mod tests {
 
     #[test]
     fn synthetic_raw_candidate_is_never_learnable() {
-        let raw = Candidates {
-            texts: vec!["かな".to_string()],
-            sub_texts: vec![String::new()],
-            hiragana: "かな".to_string(),
-            corresponding_count: vec![2],
-            candidate_ids: vec![-1],
+        let raw = ComposingText {
             is_converted: false,
-            input_count: 2,
-            input_text: "kana".to_string(),
-            composition_id: 1,
+            ..candidates(&[("かな", 2, -1)])
         };
-        assert!(!candidate_is_learnable(&raw, 0));
+        assert!(!candidate_is_learnable(&raw, &raw.suggestions[0]));
 
-        let converted = Candidates {
-            is_converted: true,
-            candidate_ids: vec![0],
-            ..raw
-        };
-        assert!(candidate_is_learnable(&converted, 0));
+        let converted = candidates(&[("かな", 2, 0), ("仮名", 2, -1)]);
+        assert!(candidate_is_learnable(&converted, &converted.suggestions[0]));
+        assert!(!candidate_is_learnable(&converted, &converted.suggestions[1]));
     }
 
     #[test]
@@ -1794,16 +1752,13 @@ mod tests {
         // After Backspace the server returns only the unconverted text (as
         // azooKey-Desktop does), even if the 3rd candidate was selected before.
         // "kyou": 4 input units for 3 kana
-        let after_remove = Candidates {
-            texts: vec!["きょう".to_string()],
-            sub_texts: vec![String::new()],
+        let after_remove = ComposingText {
             hiragana: "きょう".to_string(),
-            corresponding_count: vec![4],
-            candidate_ids: vec![-1],
             is_converted: false,
             input_count: 4,
             input_text: "kyou".to_string(),
             composition_id: 1,
+            ..candidates(&[("きょう", 4, -1)])
         };
 
         let view = view_after_remove(&after_remove);
@@ -1816,10 +1771,10 @@ mod tests {
     #[test]
     fn backspace_without_candidates_keeps_remaining_hiragana_visible() {
         // "kyo": 3 input units
-        let after_remove = Candidates {
+        let after_remove = ComposingText {
             hiragana: "きょ".to_string(),
             input_count: 3,
-            ..Candidates::default()
+            ..ComposingText::default()
         };
 
         let view = view_after_remove(&after_remove);
@@ -1898,31 +1853,16 @@ mod tests {
 
     #[test]
     fn a_restored_composition_commits_the_candidate_the_user_saw() {
-        let candidates = |texts: &[&str], counts: &[i32], ids: &[i32]| Candidates {
-            texts: texts.iter().map(|text| text.to_string()).collect(),
-            sub_texts: vec![String::new(); texts.len()],
-            corresponding_count: counts.to_vec(),
-            candidate_ids: ids.to_vec(),
-            is_converted: true,
-            ..Candidates::default()
-        };
-        let before = candidates(&["今日は", "京は"], &[5, 5], &[0, 1]);
+        let before = candidates(&[("今日は", 5, 0), ("京は", 5, 1)]);
         let shown = shown_candidate(&before, 1).unwrap();
 
-        // the restored composition lists the same candidates in another order
-        let restored = candidates(&["今日は", "京", "京は"], &[5, 3, 5], &[0, 1, 2]);
-        assert_eq!(matching_candidate(&restored, &shown), Some(2));
+        let restored = candidates(&[("今日は", 5, 0), ("京", 3, 1), ("京は", 5, 2)]);
+        assert_eq!(matching_candidate(&restored, shown), Some(2));
 
-        // the same text for a different part of the input is another candidate
-        let shorter = candidates(&["京は"], &[4], &[0]);
-        assert_eq!(matching_candidate(&shorter, &shown), None);
-
-        // the unconverted input has no id to learn
-        let raw = Candidates {
-            candidate_ids: vec![-1],
-            ..candidates(&["京は"], &[5], &[0])
-        };
-        assert_eq!(matching_candidate(&raw, &shown), None);
+        let shorter = candidates(&[("京は", 4, 0)]);
+        assert_eq!(matching_candidate(&shorter, shown), None);
+        let raw = candidates(&[("京は", 5, -1)]);
+        assert_eq!(matching_candidate(&raw, shown), None);
     }
 
     #[test]

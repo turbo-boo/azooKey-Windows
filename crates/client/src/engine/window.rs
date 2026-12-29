@@ -5,12 +5,13 @@
 
 use std::{
     future::Future,
-    sync::{LazyLock, Mutex, OnceLock, PoisonError},
+    sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError},
     time::Duration,
 };
 
 use shared::proto::{
-    window_service_client::WindowServiceClient, SetInputModeRequest, WindowPosition, WindowState,
+    window_service_client::WindowServiceClient, ComposingText, SetInputModeRequest, WindowPosition,
+    WindowState,
 };
 use tokio::{sync::Notify, time};
 use tower::service_fn;
@@ -25,9 +26,48 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 const RETRIES: u32 = 20;
 
+#[derive(Clone, Default)]
+struct Display {
+    list: Option<(Arc<ComposingText>, i32)>,
+    position: Option<WindowPosition>,
+}
+
+impl Display {
+    fn show(&mut self, candidates: &Arc<ComposingText>, selection: i32) -> bool {
+        if let Some((previous, index)) = &self.list {
+            if *index == selection
+                && (Arc::ptr_eq(previous, candidates)
+                    || previous
+                        .suggestions
+                        .iter()
+                        .map(|s| &s.text)
+                        .eq(candidates.suggestions.iter().map(|s| &s.text)))
+            {
+                return false;
+            }
+        }
+        self.list = Some((Arc::clone(candidates), selection));
+        true
+    }
+
+    // Only the dispatcher materializes the wire format, outside the lock.
+    fn into_message(self) -> WindowState {
+        let mut state = WindowState {
+            position: self.position,
+            ..WindowState::default()
+        };
+        if let Some((list, selection)) = self.list {
+            state.candidates = list.suggestions.iter().map(|s| s.text.clone()).collect();
+            state.selection = selection;
+            state.visible = true;
+        }
+        state
+    }
+}
+
 #[derive(Default)]
 struct Pending {
-    state: WindowState,
+    state: Display,
     /// the state changed since it was last sent
     changed: bool,
     input_mode: Option<String>,
@@ -68,15 +108,13 @@ fn start() -> std::io::Result<()> {
     Ok(())
 }
 
-fn update(change: impl FnOnce(&mut WindowState)) {
+fn update(change: impl FnOnce(&mut Display) -> bool) {
     let Some(channel) = channel() else {
         return;
     };
     {
         let mut pending = channel.pending();
-        let before = pending.state.clone();
-        change(&mut pending.state);
-        if pending.state == before {
+        if !change(&mut pending.state) {
             return;
         }
         pending.changed = true;
@@ -85,32 +123,23 @@ fn update(change: impl FnOnce(&mut WindowState)) {
 }
 
 /// Shows `candidates` with `selection` selected.
-pub fn show_candidates(candidates: Vec<String>, selection: i32) {
-    update(|state| {
-        state.candidates = candidates;
-        state.selection = selection;
-        state.visible = true;
-    });
+pub fn show_candidates(candidates: &Arc<ComposingText>, selection: i32) {
+    update(|state| state.show(candidates, selection));
 }
 
 pub fn hide() {
-    update(|state| {
-        state.candidates.clear();
-        state.selection = 0;
-        state.visible = false;
-    });
+    update(|state| state.list.take().is_some());
 }
 
 /// Places the windows at the caret, given in physical screen coordinates.
 pub fn set_position(top: i32, left: i32, bottom: i32, right: i32) {
-    update(|state| {
-        state.position = Some(WindowPosition {
-            top,
-            left,
-            bottom,
-            right,
-        })
-    });
+    let position = WindowPosition {
+        top,
+        left,
+        bottom,
+        right,
+    };
+    update(|state| state.position.replace(position) != Some(position));
 }
 
 /// Shows the mode indicator for `mode` for a moment.
@@ -139,7 +168,9 @@ async fn within_deadline<T>(
 ) -> Result<(), tonic::Status> {
     match time::timeout(RPC_TIMEOUT, call).await {
         Ok(result) => result.map(drop),
-        Err(_) => Err(tonic::Status::deadline_exceeded("the window server did not answer")),
+        Err(_) => Err(tonic::Status::deadline_exceeded(
+            "the window server did not answer",
+        )),
     }
 }
 
@@ -170,7 +201,7 @@ async fn dispatch(channel: &'static Channel) {
 
         let mut failed = false;
         if let Some(state) = state {
-            let request = from_this_process(state);
+            let request = from_this_process(state.into_message());
             if let Err(error) = within_deadline(client.set_window_state(request)).await {
                 tracing::warn!("Candidate window update failed: {error:?}");
                 failed = true;
@@ -184,6 +215,43 @@ async fn dispatch(channel: &'static Channel) {
                 tracing::warn!("Mode indicator update failed: {error:?}");
             }
         }
-        failures = if failed && failures < RETRIES { failures + 1 } else { 0 };
+        failures = if failed && failures < RETRIES {
+            failures + 1
+        } else {
+            0
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::proto::Suggestion;
+
+    #[test]
+    fn in_flight_state_survives_selection_changes_and_hide() {
+        let list = Arc::new(ComposingText {
+            suggestions: ["感じ", "漢字"]
+                .map(|text| Suggestion {
+                    text: text.into(),
+                    ..Suggestion::default()
+                })
+                .into(),
+            ..ComposingText::default()
+        });
+        let mut display = Display::default();
+        assert!(display.show(&list, 0));
+        let first = display.clone();
+        assert!(display.show(&list, 1));
+        assert!(!display.show(&list, 1));
+        let second = display.clone();
+        display.list = None;
+        assert_eq!(first.into_message().selection, 0);
+        let message = second.into_message();
+        assert_eq!(message.candidates, ["感じ", "漢字"]);
+        assert_eq!(message.selection, 1);
+        assert!(message.visible);
+        assert!(!display.clone().into_message().visible);
+        assert!(display.show(&list, 1));
     }
 }

@@ -1,6 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use hyper_util::rt::TokioIo;
-use shared::proto::azookey_service_client::AzookeyServiceClient;
+use shared::proto::{
+    azookey_service_client::AzookeyServiceClient, ComposingText, PredictionSuggestion,
+};
 use std::{
     cell::Cell,
     future::Future,
@@ -144,50 +146,6 @@ pub struct IPCService {
     // current-thread runtime: block_on drives the pipe I/O on the calling
     // thread instead of waiting for a wakeup from a worker thread
     runtime: Arc<tokio::runtime::Runtime>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct PredictionCandidates {
-    pub texts: Vec<String>,
-    pub prediction_ids: Vec<i32>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct Candidates {
-    pub texts: Vec<String>,
-    pub sub_texts: Vec<String>,
-    pub hiragana: String,
-    pub corresponding_count: Vec<i32>,
-    pub candidate_ids: Vec<i32>,
-    pub is_converted: bool,
-    /// Number of input units (typed keys, or kana after the converter folded
-    /// them) in the whole composition. ShrinkText counts in these units.
-    pub input_count: i32,
-    /// The input units themselves, one character each.
-    pub input_text: String,
-    /// The converter's composition these candidates belong to.
-    pub composition_id: u64,
-}
-
-impl Candidates {
-    fn from_composing_text(
-        composing_text: Option<shared::proto::ComposingText>,
-    ) -> anyhow::Result<Self> {
-        let composing_text =
-            composing_text.ok_or_else(|| anyhow::anyhow!("composing_text is None"))?;
-        let suggestions = &composing_text.suggestions;
-        Ok(Self {
-            texts: suggestions.iter().map(|s| s.text.clone()).collect(),
-            sub_texts: suggestions.iter().map(|s| s.subtext.clone()).collect(),
-            corresponding_count: suggestions.iter().map(|s| s.corresponding_count).collect(),
-            candidate_ids: suggestions.iter().map(|s| s.candidate_id).collect(),
-            is_converted: composing_text.is_converted,
-            input_count: composing_text.input_count,
-            input_text: composing_text.input_text,
-            composition_id: composing_text.composition_id,
-            hiragana: composing_text.hiragana,
-        })
-    }
 }
 
 /// Opens the pipe, retrying while every server instance is busy. Callers bound
@@ -436,18 +394,18 @@ impl IPCService {
         context: String,
         input: String,
         convert: bool,
-    ) -> anyhow::Result<Candidates> {
+    ) -> anyhow::Result<ComposingText> {
         let request = tonic::Request::new(shared::proto::BeginCompositionRequest {
             context,
             input,
             convert,
         });
         let response = converter_call!(self, begin_composition(request))?;
-        Candidates::from_composing_text(response.composing_text)
+        response.composing_text.context("composing_text is None")
     }
 
     #[tracing::instrument]
-    pub fn append_text(&mut self, composition: u64, text: String) -> anyhow::Result<Candidates> {
+    pub fn append_text(&mut self, composition: u64, text: String) -> anyhow::Result<ComposingText> {
         let request = for_composition(
             shared::proto::AppendTextRequest {
                 text_to_append: text,
@@ -455,21 +413,21 @@ impl IPCService {
             composition,
         );
         let response = converter_call!(self, append_text(request))?;
-        Candidates::from_composing_text(response.composing_text)
+        response.composing_text.context("composing_text is None")
     }
 
     #[tracing::instrument]
-    pub fn remove_text(&mut self, composition: u64) -> anyhow::Result<Candidates> {
+    pub fn remove_text(&mut self, composition: u64) -> anyhow::Result<ComposingText> {
         let request = for_composition(shared::proto::RemoveTextRequest {}, composition);
         let response = converter_call!(self, remove_text(request))?;
-        Candidates::from_composing_text(response.composing_text)
+        response.composing_text.context("composing_text is None")
     }
 
     #[tracing::instrument]
-    pub fn request_conversion(&mut self, composition: u64) -> anyhow::Result<Candidates> {
+    pub fn request_conversion(&mut self, composition: u64) -> anyhow::Result<ComposingText> {
         let request = for_composition(shared::proto::RequestConversionRequest {}, composition);
         let response = converter_call!(self, request_conversion(request))?;
-        Candidates::from_composing_text(response.composing_text)
+        response.composing_text.context("composing_text is None")
     }
 
     /// Learns candidate `candidate_id` for the start of the composition, which
@@ -492,7 +450,7 @@ impl IPCService {
         composition: u64,
         candidate_id: i32,
         predictions: bool,
-    ) -> anyhow::Result<PredictionCandidates> {
+    ) -> anyhow::Result<Vec<PredictionSuggestion>> {
         let request = for_composition(
             shared::proto::FinishCompositionRequest {
                 candidate_id,
@@ -501,10 +459,7 @@ impl IPCService {
             composition,
         );
         let response = converter_call!(self, finish_composition(request))?;
-        Ok(PredictionCandidates {
-            texts: response.suggestions.iter().map(|item| item.text.clone()).collect(),
-            prediction_ids: response.suggestions.iter().map(|item| item.prediction_id).collect(),
-        })
+        Ok(response.suggestions)
     }
 
     #[tracing::instrument]
@@ -516,20 +471,20 @@ impl IPCService {
     }
 
     #[tracing::instrument]
-    pub fn commit_prediction(&mut self, prediction_id: i32) -> anyhow::Result<PredictionCandidates> {
+    pub fn commit_prediction(
+        &mut self,
+        prediction_id: i32,
+    ) -> anyhow::Result<Vec<PredictionSuggestion>> {
         let request = tonic::Request::new(shared::proto::CommitPredictionRequest { prediction_id });
         let response = converter_call!(self, commit_prediction(request))?;
-        Ok(PredictionCandidates {
-            texts: response.suggestions.iter().map(|item| item.text.clone()).collect(),
-            prediction_ids: response.suggestions.iter().map(|item| item.prediction_id).collect(),
-        })
+        Ok(response.suggestions)
     }
 
     #[tracing::instrument]
-    pub fn shrink_text(&mut self, composition: u64, offset: i32) -> anyhow::Result<Candidates> {
+    pub fn shrink_text(&mut self, composition: u64, offset: i32) -> anyhow::Result<ComposingText> {
         let request = for_composition(shared::proto::ShrinkTextRequest { offset }, composition);
         let response = converter_call!(self, shrink_text(request))?;
-        Candidates::from_composing_text(response.composing_text)
+        response.composing_text.context("composing_text is None")
     }
 
     pub fn set_context(&mut self, composition: u64, context: String) -> anyhow::Result<()> {

@@ -92,6 +92,9 @@ fn main() -> anyhow::Result<()> {
     let mut new_path = env::var("PATH").unwrap_or_else(|_| String::new());
     new_path = format!("{};{}", backend_path_str, new_path);
     env::set_var("PATH", &new_path);
+    // llama_supports_gpu_offload also reports RPC support in the CPU build.
+    let gpu = matches!(backend_dir, "llama_cuda" | "llama_vulkan");
+    env::set_var("AZOOKEY_ZENZAI_GPU", if gpu { "1" } else { "0" });
 
     let supervisors =
         [("azookey-server.exe", "[server]"), ("ui.exe", "[ui]")].map(|(exe, prefix)| {

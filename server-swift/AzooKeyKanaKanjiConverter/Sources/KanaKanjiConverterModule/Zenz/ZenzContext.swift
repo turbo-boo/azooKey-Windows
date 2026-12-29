@@ -74,22 +74,28 @@ final class ZenzContext {
     private var model: OpaquePointer
     private var context: OpaquePointer
     private var vocab: OpaquePointer
+    private var batch: llama_batch
     private var prevInput: [llama_token] = []
+    private let cpuThreads: Int32
+    private var serialUntil: Int64 = 0
 
-    init(model: OpaquePointer, context: OpaquePointer, vocab: OpaquePointer) {
+    private init(model: OpaquePointer, context: OpaquePointer, vocab: OpaquePointer, gpu: Bool) {
         self.model = model
         self.context = context
         self.vocab = vocab
+        self.batch = llama_batch_init(Int32(llama_n_ctx(context)), 0, 1)
+        self.cpuThreads = gpu ? 0 : llama_n_threads_batch(context)
     }
 
     deinit {
+        llama_batch_free(batch)
         llama_free(context)
         llama_model_free(model)
         llama_backend_free()
     }
 
     private static var ctx_params: llama_context_params {
-        let n_threads = max(1, min(8, ProcessInfo.processInfo.processorCount - 2))
+        let n_threads = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount / 2))
         debug("Using \(n_threads) threads")
         var ctx_params = llama_context_default_params()
         ctx_params.n_ctx = 512
@@ -101,57 +107,116 @@ final class ZenzContext {
 
     static func createContext(path: String) throws -> ZenzContext {
         llama_backend_init()
-        var model_params = llama_model_default_params()
-        model_params.use_mmap = true
-        let model = llama_model_load_from_file(path, model_params)
-        guard let model else {
-            debug("Could not load model at \(path)")
-            throw ZenzError.couldNotLoadModel(path: path)
+        if ProcessInfo.processInfo.environment["AZOOKEY_ZENZAI_GPU"] == "1" {
+            do {
+                return try load(path: path, gpu: true)
+            } catch {
+                debug("GPU initialization failed, using CPU:", error)
+            }
         }
-
-        let context = llama_init_from_model(model, ctx_params)
-        guard let context else {
-            debug("Could not load context!")
-            throw ZenzError.couldNotLoadContext
+        do {
+            return try load(path: path, gpu: false)
+        } catch {
+            llama_backend_free()
+            throw error
         }
-
-        let vocab = llama_model_get_vocab(model)
-        guard let vocab else {
-            debug("Could not load vocab!")
-            throw ZenzError.couldNotLoadVocab
-        }
-
-        return ZenzContext(model: model, context: context, vocab: vocab)
     }
 
-    /// Forgets what was evaluated. The context itself is kept: recreating it
-    /// is slow, and get_logits clears the KV cache before every evaluation.
+    private static func load(path: String, gpu: Bool) throws -> ZenzContext {
+        var params = llama_model_default_params()
+        if gpu {
+            // b4846 defaults to zero layers on Windows. Keep this small
+            // model on one device rather than transferring between GPUs.
+            params.n_gpu_layers = Int32.max
+            params.split_mode = LLAMA_SPLIT_MODE_NONE
+        }
+        guard let model = llama_model_load_from_file(path, params) else {
+            throw ZenzError.couldNotLoadModel(path: path)
+        }
+        guard let vocab = llama_model_get_vocab(model) else {
+            llama_model_free(model)
+            throw ZenzError.couldNotLoadVocab
+        }
+        guard let context = llama_init_from_model(model, ctx_params) else {
+            llama_model_free(model)
+            throw ZenzError.couldNotLoadContext
+        }
+        return ZenzContext(model: model, context: context, vocab: vocab, gpu: gpu)
+    }
+
     func reset_context() {
-        llama_kv_cache_seq_rm(self.context, -1, -1, -1)
+        prevInput = []
+        llama_kv_cache_seq_rm(context, -1, -1, -1)
+    }
+
+    // Under contention each graph node waits for the slowest CPU worker.
+    // A long parallel decode switches this burst of typing to one worker.
+    private func decode() -> Bool {
+        if cpuThreads <= 1 {
+            return llama_decode(context, batch) == 0
+        }
+        let now = llama_time_us()
+        if now >= serialUntil {
+            if serialUntil != 0 {
+                llama_set_n_threads(context, cpuThreads, cpuThreads)
+                serialUntil = 0
+            }
+            let status = decodeInParallel(start: now)
+            // b4846 restores the batch's KV slots on callback abort (status 2).
+            guard status == 2 else { return status == 0 }
+            llama_set_n_threads(context, 1, 1)
+        }
+        let success = llama_decode(context, batch) == 0
+        // Try parallel work again after a pause, never in the middle of typing.
+        serialUntil = llama_time_us() + 2_000_000
+        return success
+    }
+
+    private func decodeInParallel(start: Int64) -> Int32 {
+        var deadline = start + max(75_000, 3_000 * Int64(batch.n_tokens))
+        return withUnsafeMutablePointer(to: &deadline) { pointer in
+            llama_set_abort_callback(context, { data in
+                llama_time_us() >= data!.load(as: Int64.self)
+            }, pointer)
+            defer { llama_set_abort_callback(context, nil, nil) }
+            return llama_decode(context, batch)
+        }
     }
 
     private func get_logits(tokens: [llama_token], logits_start_index: Int = 0) -> UnsafeMutablePointer<Float>? {
-        // manage kv_cache
-        do {
-            let commonTokens = self.prevInput.commonPrefix(with: tokens)
-            llama_kv_cache_seq_rm(context, 0, llama_pos(commonTokens.count), -1)
-        }
-        // the context and the batch hold n_ctx tokens; more would overflow the batch
         let n_ctx = Int(llama_n_ctx(context))
-        guard !tokens.isEmpty, tokens.count <= n_ctx else {
+        guard tokens.indices.contains(logits_start_index), tokens.count <= n_ctx else {
             debug("error: \(tokens.count) tokens do not fit the context of \(n_ctx)")
             return nil
         }
-        var batch = llama_batch_init(Int32(tokens.count), 0, 1)
-        defer { llama_batch_free(batch) }
-        for i in tokens.indices {
-            llama_batch_add(&batch, tokens[i], Int32(i), [0], logits: logits_start_index <= i)
+
+        // Only this decode's logits are returned. Re-evaluate the first
+        // requested row even if the entire prompt is unchanged.
+        var prefix = 0
+        let limit = min(prevInput.count, logits_start_index)
+        while prefix < limit && prevInput[prefix] == tokens[prefix] {
+            prefix += 1
         }
-        // 評価
-        if llama_decode(context, batch) != 0 {
+        if prefix < prevInput.count && !llama_kv_cache_seq_rm(context, 0, llama_pos(prefix), -1) {
+            reset_context()
+            prefix = 0
+        }
+
+        batch.n_tokens = Int32(tokens.count - prefix)
+        for i in prefix..<tokens.count {
+            let row = i - prefix
+            batch.token[row] = tokens[i]
+            batch.pos[row] = llama_pos(i)
+            batch.n_seq_id[row] = 1
+            batch.seq_id[row]![0] = 0
+            batch.logits[row] = i >= logits_start_index ? 1 : 0
+        }
+        guard decode() else {
+            reset_context()
             debug("llama_decode() failed")
             return nil
         }
+        prevInput = tokens
         return llama_get_logits(context)
     }
 
@@ -508,17 +573,6 @@ final class ZenzContext {
             score += maxItem.logprob
         }
         return .pass(score: score, alternativeConstraints: altTokens.unordered.sorted(by: >).map {.init(probabilityRatio: $0.probabilityRatioToMaxProb, prefixConstraint: $0.constraint)})
-    }
-
-    private func llama_batch_add(_ batch: inout llama_batch, _ id: llama_token, _ pos: llama_pos, _ seq_ids: [llama_seq_id], logits: Bool) {
-        batch.token   [Int(batch.n_tokens)] = id
-        batch.pos     [Int(batch.n_tokens)] = pos
-        batch.n_seq_id[Int(batch.n_tokens)] = Int32(seq_ids.count)
-        for i in 0..<seq_ids.count {
-            batch.seq_id[Int(batch.n_tokens)]![Int(i)] = seq_ids[i]
-        }
-        batch.logits  [Int(batch.n_tokens)] = logits ? 1 : 0
-        batch.n_tokens += 1
     }
 
     private func preprocessText(text: String) -> String {

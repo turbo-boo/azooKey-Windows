@@ -1,8 +1,9 @@
 // swift-tools-version: 6.0
 // AzooKeyKanaKanjiConverter 7d5dd99fd7f4d1251ff94ae6c75642e4b36f327b, vendored.
 //
-// The sources under Sources/ are upstream's, unmodified. Only this manifest
-// differs from upstream:
+// ZenzContext reuses the prompt prefix, limits CPU contention and offloads
+// to the GPU when the launcher selected an accelerated backend.
+// Manifest changes from upstream:
 //
 // - EfficientNGram is built with SwiftyMarisa on Windows too. Upstream
 //   excludes it there and compiles a mock instead (an initializer that loads

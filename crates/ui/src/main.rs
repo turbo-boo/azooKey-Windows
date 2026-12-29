@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use azookey_server::TonicNamedPipeServer;
-use ipc::{WindowAction, WindowController, WindowService};
+use ipc::WindowService;
 use shared::{proto::window_service_server::WindowServiceServer, AppConfig};
 use tao::dpi::PhysicalSize;
 use tao::platform::windows::{
@@ -13,9 +13,9 @@ use tao::{
     event_loop::{ControlFlow, EventLoop, EventLoopBuilder},
     window::{Window, WindowBuilder},
 };
-use tokio::sync::mpsc;
 use tonic::transport::Server;
 use uiaccess::run_with_uiaccess;
+use updates::Indicator;
 use utils::{monitor_work_area, place_at_caret, Placement};
 use windows::Win32::{
     Foundation::{HWND, RECT},
@@ -31,6 +31,7 @@ pub mod compositor;
 pub mod indicator;
 pub mod ipc;
 pub mod uiaccess;
+mod updates;
 pub mod utils;
 
 /// How long the mode indicator stays after the input mode changes.
@@ -53,7 +54,7 @@ pub enum UserEvent {
     CandidatePageReady,
     /// The mode indicator page finished loading.
     IndicatorPageReady,
-    WindowAction(WindowAction),
+    WindowUpdate,
 }
 
 /// The size of a window that follows the caret, in CSS (logical) pixels,
@@ -161,10 +162,9 @@ async fn run() -> anyhow::Result<()> {
         .with_any_thread(true)
         .build();
 
-    // initialize window controller
-    let (tx, mut rx) = mpsc::channel(32);
-    let window_controller = WindowController::new(tx.clone());
-    let grpc_service = WindowService::new(window_controller.clone());
+    let event_loop_proxy = event_loop.create_proxy();
+    let updates = WindowService::new(event_loop_proxy.clone());
+    let grpc_service = updates.clone();
 
     // start grpc server
     let incoming = TonicNamedPipeServer::new(shared::pipe::UI_PIPE)?;
@@ -184,8 +184,6 @@ async fn run() -> anyhow::Result<()> {
         std::process::exit(1);
     });
 
-    let event_loop_proxy = event_loop.create_proxy();
-
     // WebView2 defaults its user data folder to "<exe>.WebView2" next to the
     // executable, which is not writable under Program Files.
     let mut web_context = wry::WebContext::new(Some(webview_data_directory()));
@@ -199,8 +197,7 @@ async fn run() -> anyhow::Result<()> {
     )?);
     let mut candidate_theme = candidate::ThemeState::default();
     // Replay the current state after switching pages on a shared WebView.
-    let mut candidate_list: Option<String> = None;
-    let mut candidate_selection: Option<i32> = None;
+    let mut candidate_page = candidate::Page::default();
     let mut content_check = compositor::ContentCheck::default();
 
     let indicator_window = create_popup(&event_loop, "Indicator")?;
@@ -212,61 +209,6 @@ async fn run() -> anyhow::Result<()> {
     )?);
     let mut indicator_theme = indicator::IndicatorTheme::default();
     let mut input_mode: Option<String> = None;
-
-    // handle window actions
-    let proxy_clone = event_loop_proxy.clone();
-    tokio::spawn(async move {
-        while let Some(action) = rx.recv().await {
-            match action {
-                WindowAction::Show => {
-                    proxy_clone
-                        .send_event(UserEvent::WindowAction(WindowAction::Show))
-                        .unwrap();
-                }
-                WindowAction::Hide => {
-                    proxy_clone
-                        .send_event(UserEvent::WindowAction(WindowAction::Hide))
-                        .unwrap();
-                }
-                WindowAction::SetPosition {
-                    top,
-                    left,
-                    bottom,
-                    right,
-                } => {
-                    proxy_clone
-                        .send_event(UserEvent::WindowAction(WindowAction::SetPosition {
-                            top,
-                            left,
-                            bottom,
-                            right,
-                        }))
-                        .unwrap();
-                }
-                WindowAction::SetCandidate { candidates } => {
-                    proxy_clone
-                        .send_event(UserEvent::WindowAction(WindowAction::SetCandidate {
-                            candidates,
-                        }))
-                        .unwrap();
-                }
-                WindowAction::SetSelection { index } => {
-                    proxy_clone
-                        .send_event(UserEvent::WindowAction(WindowAction::SetSelection {
-                            index,
-                        }))
-                        .unwrap();
-                }
-                WindowAction::SetInputMode(input_method) => {
-                    proxy_clone
-                        .send_event(UserEvent::WindowAction(WindowAction::SetInputMode(
-                            input_method,
-                        )))
-                        .unwrap();
-                }
-            }
-        }
-    });
 
     // The indicator is shown for a moment after the input mode changes. All
     // ShowWindow calls happen on this thread, so a hide cannot overtake a
@@ -333,16 +275,7 @@ async fn run() -> anyhow::Result<()> {
                     if let Some(webview) = &candidate_webview {
                         candidate_theme.forget_applied();
                         candidate_theme.apply(webview, &AppConfig::read_cached().theme);
-                        if let Some(list) = &candidate_list {
-                            webview
-                                .evaluate_script(&format!("updateCandidates({list})"))
-                                .unwrap();
-                        }
-                        if let Some(index) = candidate_selection {
-                            webview
-                                .evaluate_script(&format!("updateSelection({index})"))
-                                .unwrap();
-                        }
+                        candidate_page.replay(webview);
                     }
                 }
                 UserEvent::IndicatorPageReady => {
@@ -354,13 +287,47 @@ async fn run() -> anyhow::Result<()> {
                         }
                     }
                 }
-                UserEvent::WindowAction(action) => {
-                    match action {
-                        WindowAction::Show => {
-                            indicator_hide_at = None;
-                            let _ = unsafe {
-                                ShowWindow(HWND(indicator_hwnd as *mut std::ffi::c_void), SW_HIDE)
-                            };
+                UserEvent::WindowUpdate => {
+                    let Some(update) = updates.take_update() else {
+                        return;
+                    };
+                    let mut moved = false;
+                    if let Some(position) = update.position {
+                        let rect = RECT {
+                            left: position.left,
+                            top: position.top,
+                            right: position.right,
+                            bottom: position.bottom,
+                        };
+                        moved = caret != Some(rect);
+                        caret = Some(rect);
+                    }
+                    let mut resized = false;
+                    if let Some(max_len) =
+                        candidate_page.update(update.candidates, update.selection)
+                    {
+                        let width = MIN_CANDIDATE_WIDTH.max(120.0 + max_len as f64 * 18.0);
+                        resized = candidate_layout.width != width;
+                        candidate_layout.width = width;
+                    }
+                    if moved || resized {
+                        candidate_layout.apply(caret, &candidate_window);
+                    }
+                    if matches!(update.indicator, Some(Indicator::Hide))
+                        && indicator_hide_at.take().is_some()
+                    {
+                        let _ = unsafe { ShowWindow(HWND(indicator_hwnd as _), SW_HIDE) };
+                    }
+
+                    let hwnd = HWND(candidate_window.hwnd() as _);
+                    if update.visible == Some(false) {
+                        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                        content_check.hide();
+                    } else {
+                        if let Some(webview) = &candidate_webview {
+                            candidate_page.apply(webview);
+                        }
+                        if update.visible == Some(true) {
                             if let Some(webview) = &candidate_webview {
                                 candidate_theme.apply(webview, &AppConfig::read_cached().theme);
                                 if indicator_webview.is_some() {
@@ -374,99 +341,37 @@ async fn run() -> anyhow::Result<()> {
                             ) {
                                 eprintln!("Cannot show candidates: {error}");
                             }
-                            let _ = unsafe {
-                                ShowWindow(
-                                    HWND(candidate_window.hwnd() as *mut std::ffi::c_void),
-                                    SW_SHOWNOACTIVATE,
-                                )
-                            };
+                            if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                                let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                            }
                         }
-                        WindowAction::Hide => {
-                            let _ = unsafe {
-                                ShowWindow(
-                                    HWND(candidate_window.hwnd() as *mut std::ffi::c_void),
-                                    SW_HIDE,
-                                )
-                            };
-                            content_check.hide();
-                        }
-                        WindowAction::SetPosition {
-                            top,
-                            left,
-                            bottom,
-                            right,
-                        } => {
-                            caret = Some(RECT {
-                                left,
-                                top,
-                                right,
-                                bottom,
-                            });
-                            candidate_layout.apply(caret, &candidate_window);
-                            indicator_layout.apply(caret, &indicator_window);
-                        }
-                        WindowAction::SetCandidate { candidates } => {
-                            let max_len = candidates
-                                .iter()
-                                .map(|s| s.chars().count())
-                                .max()
-                                .unwrap_or(0);
-                            candidate_layout.width =
-                                MIN_CANDIDATE_WIDTH.max(120.0 + max_len as f64 * 18.0);
-                            candidate_layout.apply(caret, &candidate_window);
+                    }
 
-                            let candidates = serde_json::to_string(&candidates)
-                                .context("Failed to serialize candidates")
-                                .unwrap();
-
-                            // Apply right away: re-posting it would put it
-                            // behind a Show that is already queued, and the
-                            // window would appear with the previous list.
-                            if let Some(webview) = &candidate_webview {
-                                webview
-                                    .evaluate_script(&format!("updateCandidates({})", candidates))
-                                    .unwrap();
+                    if let Some(Indicator::Show(input_method)) = update.indicator {
+                        let script = indicator::input_mode_script(&input_method);
+                        if let Some(view) = &indicator_webview {
+                            view.evaluate_script(&script).unwrap();
+                            indicator_theme.apply(view, &AppConfig::read_cached().theme.mode);
+                        } else {
+                            if unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                                return;
                             }
-                            candidate_list = Some(candidates);
-                        }
-                        WindowAction::SetSelection { index } => {
-                            if let Some(webview) = &candidate_webview {
-                                webview
-                                    .evaluate_script(&format!("updateSelection({})", index))
-                                    .unwrap();
+                            if let Err(error) = compositor::transfer(
+                                &mut candidate_webview,
+                                &mut indicator_webview,
+                                &indicator_window,
+                                indicator::HTML,
+                            ) {
+                                eprintln!("Cannot show input mode: {error}");
+                                return;
                             }
-                            candidate_selection = Some(index);
                         }
-                        WindowAction::SetInputMode(input_method) => {
-                            let script = indicator::input_mode_script(&input_method);
-                            if let Some(view) = &indicator_webview {
-                                view.evaluate_script(&script).unwrap();
-                                indicator_theme.apply(view, &AppConfig::read_cached().theme.mode);
-                            } else {
-                                let hwnd = HWND(candidate_window.hwnd() as *mut std::ffi::c_void);
-                                if unsafe { IsWindowVisible(hwnd) }.as_bool() {
-                                    return;
-                                }
-                                if let Err(error) = compositor::transfer(
-                                    &mut candidate_webview,
-                                    &mut indicator_webview,
-                                    &indicator_window,
-                                    indicator::HTML,
-                                ) {
-                                    eprintln!("Cannot show input mode: {error}");
-                                    return;
-                                }
-                            }
-                            input_mode = Some(script);
-                            indicator_layout.apply(caret, &indicator_window);
-                            let _ = unsafe {
-                                ShowWindow(
-                                    HWND(indicator_hwnd as *mut std::ffi::c_void),
-                                    SW_SHOWNOACTIVATE,
-                                )
-                            };
-                            indicator_hide_at = Some(Instant::now() + INDICATOR_DURATION);
-                        }
+                        input_mode = Some(script);
+                        indicator_layout.apply(caret, &indicator_window);
+                        let _ = unsafe { ShowWindow(HWND(indicator_hwnd as _), SW_SHOWNOACTIVATE) };
+                        indicator_hide_at = Some(Instant::now() + INDICATOR_DURATION);
+                    } else if moved && indicator_hide_at.is_some() {
+                        indicator_layout.apply(caret, &indicator_window);
                     }
                 }
             },

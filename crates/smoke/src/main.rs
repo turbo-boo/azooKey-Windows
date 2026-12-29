@@ -18,7 +18,7 @@ use shared::proto::{
     AppendTextRequest, BeginCompositionRequest, ClearTextRequest, EmptyResponse,
     FinishCompositionRequest, MoveCursorRequest, PingRequest, RequestConversionRequest,
     RemoveTextRequest, SetCandidateRequest, SetInputModeRequest, SetSelectionRequest,
-    ShrinkTextRequest,
+    ShrinkTextRequest, WindowState,
 };
 use tonic::transport::{Channel, Endpoint};
 use tower::service_fn;
@@ -466,8 +466,7 @@ async fn check_protocol(
 const CANDIDATE_WINDOW: &str = "CandidateList";
 
 /// Waits until ui.exe's candidate window is shown or hidden. The UI answers
-/// an RPC once the action is queued and applies it later on its event loop,
-/// in order; the window's state shows how far that got.
+/// an RPC when it accepts the change, before its event loop draws it.
 async fn wait_for_candidate_window(process_id: u32, visible: bool) -> Result<()> {
     let deadline = Instant::now() + CALL_TIMEOUT;
     loop {
@@ -486,9 +485,7 @@ async fn wait_for_candidate_window(process_id: u32, visible: bool) -> Result<()>
 
 async fn check_window(client: &mut WindowServiceClient<Channel>, ui_pipe: &str) -> Result<()> {
     let (ui_process, _) = peer::pipe_server(ui_pipe)?;
-    // More updates than the UI's internal queue holds (32), then the window
-    // must end up shown and, after the final Hide, hidden: the event loop
-    // has applied every action in between.
+    // Exercise both individual updates and the IME's full snapshots.
     let mut samples = Vec::new();
     let candidates: Vec<String> = ["今日", "京", "強"].iter().map(|s| s.to_string()).collect();
     for round in 0..20 {
@@ -515,6 +512,25 @@ async fn check_window(client: &mut WindowServiceClient<Channel>, ui_pipe: &str) 
     }
     wait_for_candidate_window(ui_process, true).await?;
     timed(&mut samples, client.hide_window(EmptyResponse {})).await?;
+    wait_for_candidate_window(ui_process, false).await?;
+    for index in 0..20 {
+        timed(
+            &mut samples,
+            client.set_window_state(WindowState {
+                candidates: candidates.clone(),
+                selection: index % 3,
+                visible: true,
+                position: None,
+            }),
+        )
+        .await?;
+    }
+    wait_for_candidate_window(ui_process, true).await?;
+    timed(
+        &mut samples,
+        client.set_window_state(WindowState::default()),
+    )
+    .await?;
     wait_for_candidate_window(ui_process, false).await?;
     report("window RPCs", &samples);
     Ok(())

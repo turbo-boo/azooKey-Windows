@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -5,6 +6,65 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use serde::Serialize;
 use shared::ThemeConfig;
 use wry::WebView;
+
+#[derive(Default)]
+pub struct Page {
+    list: Vec<String>,
+    selection: Option<i32>,
+    list_changed: bool,
+    selection_changed: bool,
+}
+
+impl Page {
+    /// Returns the longest row length only when the list changes.
+    pub fn update(&mut self, list: Option<Vec<String>>, selection: Option<i32>) -> Option<usize> {
+        if selection.is_some() && selection != self.selection {
+            self.selection = selection;
+            self.selection_changed = true;
+        }
+        let list = list.filter(|list| *list != self.list)?;
+        self.list = list;
+        self.list_changed = true;
+        Some(
+            self.list
+                .iter()
+                .map(|s| s.chars().count())
+                .max()
+                .unwrap_or(0),
+        )
+    }
+
+    pub fn replay(&mut self, view: &WebView) {
+        self.list_changed = true;
+        self.apply(view);
+    }
+
+    fn take_script(&mut self) -> Option<String> {
+        if !self.list_changed && !self.selection_changed {
+            return None;
+        }
+        let mut script = String::new();
+        if self.list_changed {
+            let list = serde_json::to_string(&self.list).unwrap();
+            write!(script, "updateCandidates({list});").unwrap();
+        }
+        if let Some(index) = self.selection {
+            write!(script, "updateSelection({index});").unwrap();
+        }
+        self.list_changed = false;
+        self.selection_changed = false;
+        Some(script)
+    }
+
+    pub fn apply(&mut self, view: &WebView) {
+        if let Some(script) = self.take_script() {
+            if let Err(error) = view.evaluate_script(&script) {
+                eprintln!("Failed to update candidates: {error}");
+                self.list_changed = true;
+            }
+        }
+    }
+}
 
 /// Background images larger than this are not shown: the image travels as a
 /// base64 data URL through ExecuteScript.
@@ -293,11 +353,12 @@ pub const HTML: &str = r##"
 
                     function updateCandidates(candidates) {
                         const candidateList = document.getElementById('candidate-list');
-                        const existingItems = Array.from(candidateList.children);
+                        const existingItems = candidateList.children;
 
                         candidates.forEach((candidate, index) => {
-                            if (existingItems[index]) {
-                                existingItems[index].textContent = candidate;
+                            const existing = existingItems[index];
+                            if (existing) {
+                                if (existing.textContent !== candidate) existing.textContent = candidate;
                             } else {
                                 const li = document.createElement('li');
                                 li.textContent = candidate;

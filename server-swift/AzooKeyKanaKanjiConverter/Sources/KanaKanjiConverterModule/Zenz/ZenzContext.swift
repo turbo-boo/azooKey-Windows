@@ -387,17 +387,15 @@ final class ZenzContext {
         let candidate_tokens = self.tokenize(text: self.preprocessText(text: candidate.text), add_bos: false, add_eos: false)
         let tokens = prompt_tokens + candidate_tokens
         let startOffset = prompt_tokens.count - 1
-        let pos_max = llama_kv_cache_seq_pos_max(self.context, 0)
-        debug("pos max:", pos_max)
         guard let logits = self.get_logits(tokens: tokens, logits_start_index: startOffset) else {
             debug("logits unavailable")
             return .error
         }
         let n_vocab = llama_vocab_n_tokens(vocab)
-        let is_learned_token: [(isLearned: Bool, priority: Float)] = Array(repeating: (false, 0), count: prompt_tokens.count) + candidate.data.flatMap {
-            // priorityは文字数にする→文字数が長いほど優先される
+        let hasLearnedWords = candidate.data.contains { $0.metadata.contains(.isLearned) }
+        let learnedTokens: [(isLearned: Bool, priority: Float)] = hasLearnedWords ? candidate.data.flatMap {
             Array(repeating: ($0.metadata.contains(.isLearned), logf(getLearningPriority(data: $0))), count: self.tokenize(text: $0.word, add_bos: false).count)
-        }
+        } : []
 
         var score: Float = 0
 
@@ -433,25 +431,26 @@ final class ZenzContext {
             }
             let logsumexp = logf(sumexp)
 
-            if let (mode, baseLM, personalLM) = personalizationMode, mode.alpha > 0 {
-                let prefix = tokens[..<i].dropFirst(prompt_tokens.count).map(Int.init)
-                let baseProb: [Float]
-                let personalProb: [Float]
-                // SwiftNgramのLMは無条件の場合エラーになるため(Unigram確率はサポートしていない)
-                if !prefix.isEmpty {
-                    baseProb = baseLM.bulkPredict(prefix).map { logf(Float($0) + 1e-7) }
-                    personalProb = personalLM.bulkPredict(prefix).map { logf(Float($0) + 1e-7) }
-                } else {
-                    baseProb = Array(repeating: 0, count: Int(n_vocab))
-                    personalProb = baseProb
-                }
+            if let (mode, baseLM, personalLM) = personalizationMode, mode.alpha > 0, i > prompt_tokens.count {
+                let prefix = tokens[prompt_tokens.count..<i].map(Int.init)
+                let baseProb = baseLM.bulkPredict(prefix)
+                let personalProb = personalLM.bulkPredict(prefix)
                 // p = probabilityBuffer / exp_sum
                 // p' = p / p_b * p_p
                 for (i, (lpb, lpp)) in zip(0 ..< Int(n_vocab), zip(baseProb, personalProb)) {
                     let logp = logits[startIndex + i] - logsumexp
-                    let logp_ = logp + mode.alpha * (lpp - lpb) // personalized probability
-                    tokenHeap.insertIfPossible(TokenAndLogprob(token: llama_token(i), logprob: logp_))
+                    let adjustment = logf(Float(lpp) + 1e-7) - logf(Float(lpb) + 1e-7)
+                    tokenHeap.insertIfPossible(TokenAndLogprob(token: llama_token(i), logprob: logp + mode.alpha * adjustment))
                 }
+            } else if !requestRichCandidates {
+                var best = TokenAndLogprob(token: 0, logprob: logits[startIndex] - logsumexp)
+                for index in (startIndex + 1)..<endIndex {
+                    let logprob = logits[index] - logsumexp
+                    if logprob > best.logprob {
+                        best = TokenAndLogprob(token: llama_token(index - startIndex), logprob: logprob)
+                    }
+                }
+                tokenHeap.insertIfPossible(best)
             } else {
                 // p = probabilityBuffer / exp_sum
                 for i in startIndex ..< endIndex {
@@ -479,7 +478,9 @@ final class ZenzContext {
                 } else {
                     let actual_logp: Float = logits[startIndex + Int(token_id)] - logsumexp
                     // 学習されたトークンであり、なおかつactual_expのある程度大きければ、学習されたトークンを優先する
-                    let preferLearnedToken = is_learned_token[i].isLearned && actual_logp + is_learned_token[i].priority > maxItem.logprob
+                    let index = i - prompt_tokens.count
+                    let preferLearnedToken = learnedTokens.indices.contains(index) && learnedTokens[index].isLearned
+                        && actual_logp + learnedTokens[index].priority > maxItem.logprob
                     if !preferLearnedToken {
                         // adding "\0"
                         let cchars = tokens[..<i].reduce(into: []) {
@@ -488,7 +489,7 @@ final class ZenzContext {
                         return .fixRequired(prefixConstraint: cchars.dropFirst(prompt.utf8.count).map(UInt8.init))
                     }
                 }
-            } else if !tokenHeap.isEmpty {
+            } else if requestRichCandidates {
                 tokenHeap.removeMax()
                 let prefix = tokens[..<i].reduce(into: []) {
                     $0.append(contentsOf: token_to_piece(token: $1))

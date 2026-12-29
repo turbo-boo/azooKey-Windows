@@ -121,7 +121,7 @@ Windowsの「設定」→「アプリ」から削除できます。設定・ユ�
 - **バックエンド**：次の3つから選べます。選んだものが使えないときはCPUで動きます。変更はPCの再起動後に反映されます。
   - **Vulkan**（既定）：GPUのドライバーに含まれているため、追加のインストールは不要です。
   - **CUDA**：NVIDIAのGPU専用です。[CUDA Toolkit 12系](https://developer.nvidia.com/cuda-downloads)が必要です。
-  - **CPU**：とても遅いため、おすすめしません。
+  - **CPU**：AVX2・FMA・F16Cに対応するCPUではAVX2版を、それ以外では従来のAVX版を使います。GPUが使えずCPUに切り替わる場合も同じです。
 
 ### いい感じ変換
 
@@ -196,9 +196,10 @@ cd frontend; npm ci; cd ..
 
 $base = "https://github.com/fkunn1326/llama.cpp/releases/download/b4846"
 $zips = @{
-  "llama_cpu"    = "llama-b4846-bin-win-avx-x64.zip"
-  "llama_cuda"   = "llama-b4846-bin-win-cuda-cu12.4-x64.zip"
-  "llama_vulkan" = "llama-b4846-bin-win-vulkan-x64.zip"
+  "llama_cpu"      = "llama-b4846-bin-win-avx-x64.zip"
+  "llama_cpu_avx2" = "llama-b4846-bin-win-avx2-x64.zip"
+  "llama_cuda"     = "llama-b4846-bin-win-cuda-cu12.4-x64.zip"
+  "llama_vulkan"   = "llama-b4846-bin-win-vulkan-x64.zip"
 }
 foreach ($dir in $zips.Keys) {
   Invoke-WebRequest "$base/$($zips[$dir])" -OutFile "$env:TEMP\llama.zip"

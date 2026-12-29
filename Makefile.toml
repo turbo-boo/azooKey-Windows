@@ -78,6 +78,8 @@ cp server-swift/.build/x86_64-unknown-windows-msvc/release/azookey-server.dll bu
 cp -Recurse -Force server-swift/.build/x86_64-unknown-windows-msvc/release/*.resources build
 
 cp -Recurse -Force llama_cpu build
+New-Item -ItemType Directory -Force build/llama_cpu/avx2
+cp -Force llama_cpu_avx2/*.dll build/llama_cpu/avx2/
 cp -Recurse -Force llama_cuda build
 cp -Recurse -Force llama_vulkan build
 

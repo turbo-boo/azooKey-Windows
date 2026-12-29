@@ -28,11 +28,32 @@ fn file_on_search_path(filename: &str) -> bool {
         .any(|path| path.join(filename).is_file())
 }
 
-fn select_backend_dir(configured: &str, cuda_available: bool, vulkan_available: bool) -> &'static str {
+const AVX2_DIR: &str = r"llama_cpu\avx2";
+
+fn avx2_available(base: &Path) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+            && base.join(AVX2_DIR).join("ggml-cpu.dll").is_file()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+fn select_backend_dir(
+    configured: &str,
+    cuda_available: bool,
+    vulkan_available: bool,
+    avx2_available: bool,
+) -> &'static str {
     match configured {
         "cuda" if cuda_available => "llama_cuda",
         "vulkan" if vulkan_available => "llama_vulkan",
-        "cpu" => "llama_cpu",
+        _ if avx2_available => AVX2_DIR,
         _ => "llama_cpu",
     }
 }
@@ -58,8 +79,12 @@ fn main() -> anyhow::Result<()> {
     let cuda_available =
         file_on_search_path("cudart64_12.dll") && file_on_search_path("cublas64_12.dll");
     let vulkan_available = file_on_search_path("vulkan-1.dll");
-    let backend_dir =
-        select_backend_dir(config.zenzai.backend.as_str(), cuda_available, vulkan_available);
+    let backend_dir = select_backend_dir(
+        &config.zenzai.backend,
+        cuda_available,
+        vulkan_available,
+        avx2_available(&exe_path),
+    );
 
     let backend_path = exe_path.join(backend_dir);
     let backend_path_str = backend_path.to_string_lossy();
@@ -160,7 +185,7 @@ fn start_process(base_dir: &Path, exe: &str, prefix: &str) -> std::io::Result<Ch
 
 #[cfg(test)]
 mod tests {
-    use super::{restart_delay, select_backend_dir, MAX_RESTART_DELAY};
+    use super::{restart_delay, select_backend_dir, AVX2_DIR, MAX_RESTART_DELAY};
     use std::time::Duration;
 
     #[test]
@@ -174,22 +199,39 @@ mod tests {
 
     #[test]
     fn vulkan_is_used_when_runtime_is_available() {
-        assert_eq!(select_backend_dir("vulkan", false, true), "llama_vulkan");
+        assert_eq!(
+            select_backend_dir("vulkan", false, true, true),
+            "llama_vulkan"
+        );
     }
 
     #[test]
     fn unavailable_accelerated_backend_falls_back_to_cpu() {
-        assert_eq!(select_backend_dir("vulkan", false, false), "llama_cpu");
-        assert_eq!(select_backend_dir("cuda", false, true), "llama_cpu");
+        assert_eq!(
+            select_backend_dir("vulkan", false, false, false),
+            "llama_cpu"
+        );
+        assert_eq!(select_backend_dir("cuda", false, true, false), "llama_cpu");
+        assert_eq!(select_backend_dir("vulkan", false, false, true), AVX2_DIR);
+        assert_eq!(select_backend_dir("cuda", false, true, true), AVX2_DIR);
+    }
+
+    #[test]
+    fn explicit_cpu_never_selects_a_gpu() {
+        assert_eq!(select_backend_dir("cpu", true, true, true), AVX2_DIR);
+        assert_eq!(select_backend_dir("cpu", true, true, false), "llama_cpu");
     }
 
     #[test]
     fn cuda_is_used_only_when_required_runtime_is_available() {
-        assert_eq!(select_backend_dir("cuda", true, true), "llama_cuda");
+        assert_eq!(select_backend_dir("cuda", true, true, true), "llama_cuda");
     }
 
     #[test]
     fn unknown_backend_falls_back_to_cpu() {
-        assert_eq!(select_backend_dir("unknown", true, true), "llama_cpu");
+        assert_eq!(
+            select_backend_dir("unknown", true, true, false),
+            "llama_cpu"
+        );
     }
 }

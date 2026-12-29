@@ -17,7 +17,7 @@ use shared::proto::{
 };
 use shared::{parse_magic_candidates, validate_magic_endpoint_parts, AppConfig};
 
-use std::collections::hash_map::RandomState;
+use std::collections::{hash_map::RandomState, HashSet};
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::hash::BuildHasher;
@@ -98,30 +98,27 @@ unsafe fn take_string(ptr: *mut c_char) -> String {
     text
 }
 
-/// Copies a candidate list returned by the converter and releases the original.
-unsafe fn take_candidates(list: *mut *mut FFICandidate, length: c_int) -> Vec<FFICandidateData> {
-    let candidates = (0..length.max(0) as usize)
-        .map(|index| {
-            let candidate = &**list.add(index);
-            FFICandidateData {
-                text: CStr::from_ptr(candidate.text).to_string_lossy().into_owned(),
+/// Keep the first occurrence and its original learning id. The set borrows
+/// the converter's strings only until the list is released by the caller.
+unsafe fn copy_suggestions(list: *mut *mut FFICandidate, length: c_int) -> Vec<Suggestion> {
+    let count = length.max(0) as usize;
+    let mut seen = HashSet::with_capacity(count);
+    let mut suggestions = Vec::with_capacity(count);
+    for index in 0..count {
+        let candidate = &**list.add(index);
+        let text = CStr::from_ptr(candidate.text);
+        if seen.insert(text) {
+            suggestions.push(Suggestion {
+                text: text.to_string_lossy().into_owned(),
                 subtext: CStr::from_ptr(candidate.subtext)
                     .to_string_lossy()
                     .into_owned(),
                 corresponding_count: candidate.corresponding_count,
-                candidate_index: candidate.candidate_index,
-            }
-        })
-        .collect();
-    FreeCandidates(list, length);
-    candidates
-}
-
-struct FFICandidateData {
-    text: String,
-    subtext: String,
-    corresponding_count: i32,
-    candidate_index: i32,
+                candidate_id: candidate.candidate_index,
+            });
+        }
+    }
+    suggestions
 }
 
 fn initialize(path: &str) {
@@ -349,26 +346,13 @@ fn require_medium_integrity<T>(request: &Request<T>) -> Result<(), Status> {
 }
 
 fn get_composed_text(rich_candidates: bool) -> Vec<Suggestion> {
-    let candidates = unsafe {
-        let mut length: c_int = 0;
-        let result = GetComposedText(&mut length, rich_candidates);
-        take_candidates(result, length)
-    };
-
-    let mut suggestions: Vec<Suggestion> = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        // check if suggestions have the same text
-        if suggestions.iter().any(|s| s.text == candidate.text) {
-            continue;
-        }
-        suggestions.push(Suggestion {
-            text: candidate.text,
-            subtext: candidate.subtext,
-            corresponding_count: candidate.corresponding_count,
-            candidate_id: candidate.candidate_index,
-        });
+    unsafe {
+        let mut length = 0;
+        let list = GetComposedText(&mut length, rich_candidates);
+        let suggestions = copy_suggestions(list, length);
+        FreeCandidates(list, length);
+        suggestions
     }
-    suggestions
 }
 
 fn refresh_runtime_config() {
@@ -431,19 +415,21 @@ fn composing_text_response(raw: RawComposingText, edit: CompositionEdit) -> Comp
 }
 
 fn get_post_composition_predictions() -> Vec<PredictionSuggestion> {
-    let candidates = unsafe {
-        let mut length: c_int = 0;
-        let result = GetPostCompositionPredictions(&mut length);
-        take_candidates(result, length)
-    };
-
-    candidates
-        .into_iter()
-        .map(|candidate| PredictionSuggestion {
-            text: candidate.text,
-            prediction_id: candidate.candidate_index,
-        })
-        .collect()
+    unsafe {
+        let mut length = 0;
+        let list = GetPostCompositionPredictions(&mut length);
+        let predictions = (0..length.max(0) as usize)
+            .map(|index| {
+                let candidate = &**list.add(index);
+                PredictionSuggestion {
+                    text: CStr::from_ptr(candidate.text).to_string_lossy().into_owned(),
+                    prediction_id: candidate.candidate_index,
+                }
+            })
+            .collect();
+        FreeCandidates(list, length);
+        predictions
+    }
 }
 
 fn commit_prediction(prediction_id: i32) -> Vec<PredictionSuggestion> {

@@ -383,18 +383,16 @@ func candidateDisplayText(_ candidate: Candidate) -> String {
 @MainActor public func get_post_composition_predictions(
     lengthPtr: UnsafeMutablePointer<Int32>
 ) -> UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?> {
-    var result: [FFICandidate] = []
-    for (index, prediction) in lastPredictionCandidates.enumerated() {
-        result.append(FFICandidate(
-            text: strdup(prediction.text),
+    lengthPtr.pointee = Int32(lastPredictionCandidates.count)
+    return candidateList(count: lastPredictionCandidates.count) { index in
+        FFICandidate(
+            text: strdup(lastPredictionCandidates[index].text),
             subtext: strdup(""),
-            hiragana: strdup(""),
+            hiragana: nil,
             correspondingCount: 0,
             candidateIndex: Int32(index)
-        ))
+        )
     }
-    lengthPtr.pointee = Int32(result.count)
-    return to_list_pointer(result)
 }
 
 @_silgen_name("CommitPrediction")
@@ -422,11 +420,14 @@ func candidateDisplayText(_ candidate: Candidate) -> String {
     clearPostCompositionPredictionState()
 }
 
-func to_list_pointer(_ list: [FFICandidate]) -> UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?> {
-    let pointer = UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?>.allocate(capacity: list.count)
-    for (i, item) in list.enumerated() {
-        pointer[i] = UnsafeMutablePointer<FFICandidate>.allocate(capacity: 1)
-        pointer[i]?.pointee = item
+private func candidateList(
+    count: Int, make: (Int) -> FFICandidate
+) -> UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?> {
+    let pointer = UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?>.allocate(capacity: count)
+    for i in 0..<count {
+        let item = UnsafeMutablePointer<FFICandidate>.allocate(capacity: 1)
+        item.initialize(to: make(i))
+        pointer.advanced(by: i).initialize(to: item)
     }
     return pointer
 }
@@ -454,41 +455,45 @@ public func free_candidates(
     list.deallocate()
 }
 
+/// Candidates consuming the same input units leave the same suffix.
+struct CandidateSuffixes {
+    let original: ComposingText
+    private var partial: [Int: String] = [:]
+
+    init(_ original: ComposingText) {
+        self.original = original
+    }
+
+    mutating func suffix(after count: Int) -> String {
+        if count >= original.input.count { return "" }
+        if let cached = partial[count] { return cached }
+        var remainder = original
+        remainder.prefixComplete(correspondingCount: count)
+        partial[count] = remainder.convertTarget
+        return remainder.convertTarget
+    }
+}
+
 @_silgen_name("GetComposedText")
 @MainActor public func get_composed_text(
     lengthPtr: UnsafeMutablePointer<Int32>,
     requestRichCandidates: Bool
 ) -> UnsafeMutablePointer<UnsafeMutablePointer<FFICandidate>?> {
-    let hiragana = composingText.convertTarget
     let contextString = (config["context"] as? String) ?? ""
     let options = getOptions(context: contextString, requestRichCandidates: requestRichCandidates)
-    let converted = converter.requestCandidates(composingText, options: options)
-    lastCandidates = converted.mainResults
-    var result: [FFICandidate] = []
-
-    for i in 0..<converted.mainResults.count {
-        let candidate = converted.mainResults[i]
-
-        let text = strdup(candidateDisplayText(candidate))
-        let hiragana = strdup(hiragana)
-        let correspondingCount = candidate.correspondingCount
-
-        var afterComposingText = composingText
-        afterComposingText.prefixComplete(correspondingCount: correspondingCount)
-        let subtext = strdup(afterComposingText.convertTarget)
-
-        result.append(FFICandidate(
-            text: text,
-            subtext: subtext,
-            hiragana: hiragana,
-            correspondingCount: Int32(correspondingCount),
+    lastCandidates = converter.requestCandidates(composingText, options: options).mainResults
+    var suffixes = CandidateSuffixes(composingText)
+    lengthPtr.pointee = Int32(lastCandidates.count)
+    return candidateList(count: lastCandidates.count) { i in
+        let candidate = lastCandidates[i]
+        return FFICandidate(
+            text: strdup(candidateDisplayText(candidate)),
+            subtext: strdup(suffixes.suffix(after: candidate.correspondingCount)),
+            hiragana: nil, // Already returned once for the composition; keep the ABI slot.
+            correspondingCount: Int32(candidate.correspondingCount),
             candidateIndex: Int32(i)
-        ))        
+        )
     }
-
-    lengthPtr.pointee = Int32(result.count)
-
-    return to_list_pointer(result)
 }
 
 @_silgen_name("ShrinkText")

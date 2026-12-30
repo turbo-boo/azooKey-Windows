@@ -16,27 +16,32 @@ import ffi
 @MainActor var textReplacer: TextReplacer = .empty
 
 enum ZenzaiModel: String, CaseIterable {
-    case v3Small = "zenz-v3-small"
     case v32Small = "zenz-v3.2-small"
     case v32XSmall = "zenz-v3.2-xsmall"
     case v35XSmall = "zenz-v3.5-xsmall"
     case nagamochi = "nagamochi-v1-stage2"
 
-    var filename: String {
-        self == .v3Small ? "zenz.gguf" : rawValue + ".gguf"
-    }
+    static let defaultModel = Self.v35XSmall
+    var filename: String { rawValue + ".gguf" }
 
     static func selected(_ id: String?, in directory: URL) -> URL {
-        let model = id.flatMap(Self.init(rawValue:)) ?? .v3Small
+        let model = id.flatMap(Self.init(rawValue:)) ?? defaultModel
         let url = directory.appendingPathComponent(model.filename)
-        if model != .v3Small && !FileManager.default.isReadableFile(atPath: url.path) {
-            return directory.appendingPathComponent(Self.v3Small.filename)
+        if model != defaultModel && !FileManager.default.isReadableFile(atPath: url.path) {
+            return directory.appendingPathComponent(defaultModel.filename)
         }
         return url
     }
 }
 
-@MainActor var modelURL = URL(filePath: "zenz.gguf")
+@_cdecl("BenchmarkBackend")
+public func benchmarkBackend(_ directory: UnsafePointer<CChar>, _ id: UnsafePointer<CChar>) -> UInt64 {
+    guard let model = ZenzaiModel(rawValue: String(cString: id)) else { return 0 }
+    let path = URL(filePath: String(cString: directory)).appendingPathComponent(model.filename).path
+    return benchmarkZenzai(path: path, recurrent: model == .nagamochi)
+}
+
+@MainActor var modelURL = URL(filePath: ZenzaiModel.defaultModel.filename)
 @MainActor var corrections = NagamochiHistory()
 @MainActor private var lastUsedNagamochi = false
 

@@ -68,6 +68,7 @@ struct FFICandidate {
 
 unsafe extern "C" {
     fn Initialize(path: *const c_char, use_zenzai: bool);
+    fn BenchmarkBackend(directory: *const c_char, model: *const c_char) -> u64;
     fn SetContext(context: *const c_char);
     fn AppendText(input: *const c_char, cursorPtr: *mut c_int) -> *mut c_char;
     fn RemoveText(cursorPtr: *mut c_int) -> *mut c_char;
@@ -759,10 +760,19 @@ impl AzookeyService for MyAzookeyService {
 // on the main thread, one at a time; handlers do not await between FFI calls.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("AzookeyServer started");
-    // get executable directory
     let current_exe = std::env::current_exe()?;
     let parent_dir = current_exe.parent().unwrap();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--benchmark-backend")) {
+        let directory = CString::new(parent_dir.to_str().ok_or("invalid install path")?)?;
+        let model = CString::new(std::env::args().nth(2).ok_or("missing model")?)?;
+        let micros = unsafe { BenchmarkBackend(directory.as_ptr(), model.as_ptr()) };
+        if micros == 0 {
+            return Err("inference benchmark failed".into());
+        }
+        println!("benchmark_us={micros}");
+        return Ok(());
+    }
+    println!("AzookeyServer started");
     let settings_stamp = AppConfig::file_stamp();
     initialize(parent_dir.to_str().unwrap());
     refresh_runtime_config();

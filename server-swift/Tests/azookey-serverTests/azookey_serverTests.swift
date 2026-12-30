@@ -55,13 +55,13 @@ private let modelDirectory = URL(fileURLWithPath: #filePath)
     .deletingLastPathComponent()
     .appendingPathComponent("../../..")
     .standardizedFileURL
-private let modelPath = modelDirectory.appendingPathComponent("zenz.gguf").path
+private let modelPath = modelDirectory.appendingPathComponent(ZenzaiModel.defaultModel.filename).path
 private let dictionary = modelDirectory.appendingPathComponent("server-swift/azooKey_dictionary_storage/Dictionary")
 
-@Test func missingAndUnknownModelsUseTheOriginalWeights() {
+@Test func retiredMissingAndUnknownModelsUseV35() {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    for id in [nil, "../other.gguf", "zenz-v3.2-small"] {
-        #expect(ZenzaiModel.selected(id, in: directory) == directory.appendingPathComponent("zenz.gguf"))
+    for id in [nil, "zenz-v3-small", "../other.gguf", "zenz-v3.2-small"] {
+        #expect(ZenzaiModel.selected(id, in: directory) == directory.appendingPathComponent("zenz-v3.5-xsmall.gguf"))
     }
 }
 
@@ -75,7 +75,7 @@ private let dictionary = modelDirectory.appendingPathComponent("server-swift/azo
     let engine = KanaKanjiConverter()
     var input = ComposingText()
     input.insertAtCursorPosition("toukyou", inputStyle: .roman2kana)
-    for model in ZenzaiModel.allCases + [.v3Small] {
+    for model in ZenzaiModel.allCases + [.defaultModel] {
         modelURL = ZenzaiModel.selected(model.rawValue, in: modelDirectory)
         var options = getOptions(context: "新幹線で")
         options.dictionaryResourceURL = dictionary

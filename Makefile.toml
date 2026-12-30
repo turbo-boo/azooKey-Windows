@@ -80,7 +80,6 @@ cp -Recurse -Force server-swift/.build/x86_64-unknown-windows-msvc/release/*.res
 cp -Recurse -Force llama_cpu build
 New-Item -ItemType Directory -Force build/llama_cpu/avx2
 cp -Force llama_cpu_avx2/*.dll build/llama_cpu/avx2/
-cp -Recurse -Force llama_cuda build
 cp -Recurse -Force llama_vulkan build
 
 cp $env:APPDATA/../Local/Programs/Swift/Runtimes/*/usr/bin/* build
@@ -88,7 +87,10 @@ cp $env:APPDATA/../Local/Programs/Swift/Runtimes/*/usr/bin/* build
 cp -Recurse -Force server-swift/azooKey_emoji_dictionary_storage/EmojiDictionary build
 cp -Recurse -Force server-swift/azooKey_dictionary_storage/Dictionary build
 
-cp zenz.gguf build
+Copy-Item zenz.gguf,zenz-v3.2-small.gguf,zenz-v3.2-xsmall.gguf,zenz-v3.5-xsmall.gguf,nagamochi-v1-stage2.gguf,nagamochi-LICENSE.txt build -ErrorAction Stop
+foreach ($name in 'azk_hc4','azk_rwkv') {
+    Copy-Item "server-swift/$name.dll","server-swift/${name}_vulkan.dll","server-swift/$name-LICENSE.txt" build -ErrorAction Stop
+}
 
 icacls build/azookey_windows.dll /grant "*S-1-15-2-1:(RX)"
 icacls build/x86/azookey_windows.dll /grant "*S-1-15-2-1:(RX)"

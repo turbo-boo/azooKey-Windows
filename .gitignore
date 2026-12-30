@@ -6,5 +6,7 @@ logs/*
 .idea
 
 *.gguf
+/nagamochi-LICENSE.txt
+/server-swift/azk_*-LICENSE.txt
 *.dll
 *.lib

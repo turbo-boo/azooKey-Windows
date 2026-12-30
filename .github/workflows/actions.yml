@@ -189,7 +189,6 @@ jobs:
       run: |
         if ("${{ steps.native.outputs.cache-hit }}" -ne "true") { ./server-swift/native/build.ps1 }
         (Resolve-Path server-swift).Path | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-        "LIB=$(Resolve-Path server-swift);$env:LIB" >> $env:GITHUB_ENV
 
     - name: Install node dependencies
       run: |

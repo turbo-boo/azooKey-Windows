@@ -134,9 +134,11 @@ static bool try_gpu(const char *path, int32_t threads, azk_engine *out) {
 
 #ifdef AZK_hc4
 extern "C" AZK_EXPORT bool azk_zenz_gpu_open(const char *path, int32_t threads, azk_engine *out) {
+#else
+extern "C" AZK_EXPORT bool azk_rwkv_gpu_open(const char *path, int32_t threads, azk_engine *out) {
+#endif
     return try_gpu(path, threads, out);
 }
-#endif
 #endif
 
 extern "C" AZK_EXPORT bool AZK_OPEN(const char *path, int32_t threads, azk_engine *out) {

@@ -31,6 +31,7 @@ typedef struct azk_engine {
 AZK_HC4_API bool azk_hc4_open(const char *path, int32_t threads, azk_engine *out);
 AZK_HC4_API bool azk_zenz_gpu_open(const char *path, int32_t threads, azk_engine *out);
 AZK_RWKV_API bool azk_rwkv_open(const char *path, int32_t threads, azk_engine *out);
+AZK_RWKV_API bool azk_rwkv_gpu_open(const char *path, int32_t threads, azk_engine *out);
 
 #undef AZK_HC4_API
 #undef AZK_RWKV_API

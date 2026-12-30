@@ -21,9 +21,10 @@ final class NativeDecoder: ZenzDecoder {
         self.engine = engine
     }
 
-    static func openVulkan(path: String) -> NativeDecoder? {
+    static func openVulkan(path: String, recurrent: Bool = false) -> NativeDecoder? {
         var engine = azk_engine()
-        guard azk_zenz_gpu_open(path, 2, &engine) else { return nil }
+        let loaded = recurrent ? azk_rwkv_gpu_open(path, 2, &engine) : azk_zenz_gpu_open(path, 2, &engine)
+        guard loaded else { return nil }
         return NativeDecoder(engine: engine)
     }
 

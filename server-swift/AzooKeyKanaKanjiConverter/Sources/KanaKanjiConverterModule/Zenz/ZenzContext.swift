@@ -233,12 +233,41 @@ private final class LegacyDecoder: ZenzDecoder {
     }
 }
 
+public func benchmarkZenzai(path: String, recurrent: Bool) -> UInt64 {
+    let context: ZenzContext
+    if ProcessInfo.processInfo.environment["AZOOKEY_ZENZAI_GPU"] == "1" {
+        // A CPU fallback must not be reported as a Vulkan measurement.
+        guard let decoder = NativeDecoder.openVulkan(path: path, recurrent: recurrent) else { return 0 }
+        context = ZenzContext(decoder: decoder, recurrent: recurrent)
+    } else {
+        guard let cpu = try? ZenzContext.createContext(path: path) else { return 0 }
+        context = cpu
+    }
+    let cases = [("トウキョウ", "東京"), ("カンジ", "漢字"), ("ヘンカン", "変換"), ("ニホンゴ", "日本語")]
+    let options = ConvertRequestOptions.ZenzaiVersionDependentMode.v3(.init(leftSideContext: "新幹線で"))
+    var samples = [UInt64]()
+    for round in 0...5 {
+        var elapsed: UInt64 = 0
+        for (input, text) in cases {
+            let candidate = Candidate(text: text, value: 0, correspondingCount: input.count, lastMid: 0, data: [])
+            let start = DispatchTime.now().uptimeNanoseconds
+            let result = context.evaluate_candidate(input: input, candidate: candidate, requestRichCandidates: false,
+                personalizationMode: nil, versionDependentConfig: options)
+            elapsed += DispatchTime.now().uptimeNanoseconds - start
+            if case .error = result { return 0 }
+        }
+        if round > 0 { samples.append(elapsed) }
+    }
+    samples.sort()
+    return samples[samples.count / 2] / UInt64(cases.count) / 1000
+}
+
 final class ZenzContext {
     private let decoder: any ZenzDecoder
     private let recurrent: Bool
     private var lastEvaluation: (tokens: [Int32], start: Int, logits: UnsafeMutablePointer<Float>)?
 
-    private init(decoder: any ZenzDecoder, recurrent: Bool = false) {
+    fileprivate init(decoder: any ZenzDecoder, recurrent: Bool = false) {
         self.decoder = decoder
         self.recurrent = recurrent
     }

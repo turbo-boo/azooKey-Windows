@@ -30,6 +30,8 @@ pub mod candidate;
 pub mod compositor;
 pub mod indicator;
 pub mod ipc;
+#[cfg(test)]
+mod tests;
 pub mod uiaccess;
 mod updates;
 pub mod utils;

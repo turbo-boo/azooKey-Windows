@@ -475,8 +475,34 @@ pub const HTML: &str = r##"
 
 #[cfg(test)]
 mod tests {
-    use super::{theme_payload, ThemeState, MAX_BACKGROUND_IMAGE_BYTES};
+    use super::{theme_payload, Page, ThemeState, MAX_BACKGROUND_IMAGE_BYTES};
     use shared::ThemeConfig;
+
+    #[test]
+    fn replacing_rows_reapplies_selection_even_when_the_index_is_unchanged() {
+        let mut page = Page::default();
+        let rows = vec!["感じ".into(), "漢字".into()];
+        assert_eq!(page.update(Some(rows.clone()), Some(1)), Some(2));
+        assert_eq!(
+            page.take_script().unwrap(),
+            r#"updateCandidates(["感じ","漢字"]);updateSelection(1);"#
+        );
+        assert_eq!(page.update(Some(rows), Some(1)), None);
+        assert!(page.take_script().is_none());
+
+        page.update(None, Some(0));
+        assert_eq!(page.take_script().unwrap(), "updateSelection(0);");
+        page.update(Some(vec!["仮名".into()]), None);
+        assert_eq!(
+            page.take_script().unwrap(),
+            r#"updateCandidates(["仮名"]);updateSelection(0);"#
+        );
+        assert_eq!(page.update(Some(vec![]), None), Some(0));
+        assert_eq!(
+            page.take_script().unwrap(),
+            "updateCandidates([]);updateSelection(0);"
+        );
+    }
 
     fn payload(theme: &ThemeConfig) -> serde_json::Value {
         let payload = ThemeState::default().payload_if_changed(theme).unwrap();

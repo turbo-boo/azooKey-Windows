@@ -32,6 +32,9 @@ use windows::{
 
 pub mod presentation;
 
+#[cfg(test)]
+mod tests;
+
 #[allow(dead_code)]
 struct UnsafeSecurityAttributes(SECURITY_ATTRIBUTES);
 

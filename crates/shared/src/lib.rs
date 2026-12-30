@@ -58,10 +58,26 @@ fn get_config_root() -> PathBuf {
 
 const SETTINGS_FILENAME: &str = "settings.json";
 
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ZenzaiModel {
+    #[default]
+    #[serde(rename = "zenz-v3-small")]
+    V3Small,
+    #[serde(rename = "zenz-v3.2-small")]
+    V32Small,
+    #[serde(rename = "zenz-v3.2-xsmall")]
+    V32XSmall,
+    #[serde(rename = "zenz-v3.5-xsmall")]
+    V35XSmall,
+    #[serde(rename = "nagamochi-v1-stage2")]
+    NagamochiV1Stage2,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(default)]
 pub struct ZenzaiConfig {
     pub enable: bool,
+    pub model: ZenzaiModel,
     pub profile: String,
     pub backend: String,
 }
@@ -70,6 +86,7 @@ impl Default for ZenzaiConfig {
     fn default() -> Self {
         Self {
             enable: false,
+            model: ZenzaiModel::default(),
             profile: String::new(),
             backend: "vulkan".to_string(),
         }
@@ -257,7 +274,12 @@ impl Default for AppConfig {
 /// default on its own, so one bad value does not discard the rest of the
 /// user's settings. Only text that is not a JSON object is an error.
 fn parse_settings(source: &str) -> serde_json::Result<AppConfig> {
-    let file: serde_json::Value = serde_json::from_str(source)?;
+    let mut file: serde_json::Value = serde_json::from_str(source)?;
+    if let Some(serde_json::Value::String(backend)) = file.pointer_mut("/zenzai/backend") {
+        if backend == "cuda" {
+            *backend = "vulkan".into();
+        }
+    }
     if !file.is_object() {
         return Err(serde::de::Error::custom("the settings are not a JSON object"));
     }
@@ -743,6 +765,20 @@ mod tests {
     }
 
     #[test]
+    fn retired_cuda_setting_keeps_the_selected_model_on_vulkan() {
+        let config = parse_settings(
+            r#"{"zenzai":{"enable":true,"backend":"cuda","model":"zenz-v3.5-xsmall"}}"#,
+        )
+        .unwrap();
+        assert!(config.zenzai.enable);
+        assert_eq!(config.zenzai.backend, "vulkan");
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["zenzai"]["model"],
+            "zenz-v3.5-xsmall"
+        );
+    }
+
+    #[test]
     fn legacy_config_deserializes_with_new_defaults() {
         let config: AppConfig = serde_json::from_str(
             r#"{
@@ -751,6 +787,7 @@ mod tests {
             }"#,
         )
         .unwrap();
+        assert_eq!(config.zenzai.model, super::ZenzaiModel::V3Small);
         assert_eq!(config.learning.mode, "inputAndOutput");
         assert!(config.shortcuts.ctrl_space_toggle);
         assert!(config.shortcuts.alt_backquote_toggle);
@@ -761,6 +798,31 @@ mod tests {
         assert_eq!(config.prediction.max_candidates, 5);
         assert!(!config.magic_conversion.enabled);
         assert_eq!(config.magic_conversion.timeout_seconds, 10);
+    }
+
+    #[test]
+    fn model_selection_round_trips_and_invalid_ids_preserve_other_settings() {
+        for id in [
+            "zenz-v3-small",
+            "zenz-v3.2-small",
+            "zenz-v3.2-xsmall",
+            "zenz-v3.5-xsmall",
+            "nagamochi-v1-stage2",
+        ] {
+            let source = serde_json::json!({"zenzai": {"model": id}});
+            let settings = parse_settings(&source.to_string()).unwrap();
+            assert_eq!(
+                serde_json::to_value(settings).unwrap()["zenzai"]["model"],
+                id
+            );
+        }
+        let settings = parse_settings(
+            r#"{"zenzai":{"enable":true,"model":"../unknown.gguf","backend":"cpu"}}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.zenzai.model, super::ZenzaiModel::V3Small);
+        assert!(settings.zenzai.enable);
+        assert_eq!(settings.zenzai.backend, "cpu");
     }
 
     #[test]

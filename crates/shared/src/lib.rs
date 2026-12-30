@@ -3,6 +3,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
+pub mod benchmark;
+#[cfg(windows)]
 pub mod pipe;
 
 pub mod proto {
@@ -60,17 +62,41 @@ const SETTINGS_FILENAME: &str = "settings.json";
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ZenzaiModel {
-    #[default]
-    #[serde(rename = "zenz-v3-small")]
-    V3Small,
     #[serde(rename = "zenz-v3.2-small")]
     V32Small,
     #[serde(rename = "zenz-v3.2-xsmall")]
     V32XSmall,
-    #[serde(rename = "zenz-v3.5-xsmall")]
+    #[default]
+    #[serde(rename = "zenz-v3.5-xsmall", alias = "zenz-v3-small")]
     V35XSmall,
     #[serde(rename = "nagamochi-v1-stage2")]
     NagamochiV1Stage2,
+}
+
+pub const AVX2_DIR: &str = r"llama_cpu\avx2";
+
+pub fn avx2_available(base: &Path) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+            && base.join(AVX2_DIR).join("ggml-cpu.dll").is_file()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = base;
+        false
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct BackendMeasurement {
+    #[serde(default)]
+    pub hardware: String,
+    pub model: ZenzaiModel,
+    pub cpu_us: u64,
+    pub vulkan_us: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -80,6 +106,32 @@ pub struct ZenzaiConfig {
     pub model: ZenzaiModel,
     pub profile: String,
     pub backend: String,
+    pub measurement: Option<BackendMeasurement>,
+}
+
+impl ZenzaiConfig {
+    pub fn needs_measurement(&self, hardware: &str) -> bool {
+        self.backend == "auto"
+            && self
+                .measurement
+                .as_ref()
+                .is_none_or(|m| m.model != self.model || m.hardware != hardware || m.cpu_us == 0)
+    }
+
+    pub fn effective_backend(&self) -> &str {
+        if self.backend != "auto" {
+            return &self.backend;
+        }
+        match &self.measurement {
+            Some(m)
+                if m.model == self.model
+                    && m.vulkan_us.is_some_and(|us| us > 0 && us < m.cpu_us) =>
+            {
+                "vulkan"
+            }
+            _ => "cpu",
+        }
+    }
 }
 
 impl Default for ZenzaiConfig {
@@ -89,6 +141,7 @@ impl Default for ZenzaiConfig {
             model: ZenzaiModel::default(),
             profile: String::new(),
             backend: "vulkan".to_string(),
+            measurement: None,
         }
     }
 }
@@ -281,7 +334,9 @@ fn parse_settings(source: &str) -> serde_json::Result<AppConfig> {
         }
     }
     if !file.is_object() {
-        return Err(serde::de::Error::custom("the settings are not a JSON object"));
+        return Err(serde::de::Error::custom(
+            "the settings are not a JSON object",
+        ));
     }
     if let Ok(config) = AppConfig::deserialize(&file) {
         return Ok(config);
@@ -344,6 +399,18 @@ fn merge_valid_settings(merged: &mut serde_json::Value, pointer: &str, file: &se
 }
 
 impl AppConfig {
+    pub fn lock_settings() -> std::io::Result<std::fs::File> {
+        let dir = get_config_root();
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("settings.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
     /// Saves the settings. Readers (IME, UI, server, settings app) may open
     /// the file at any time, so a temporary file replaces the settings in one
     /// step and nobody reads a half-written file. The temporary file is
@@ -356,8 +423,7 @@ impl AppConfig {
         std::fs::create_dir_all(&config_root)?;
         let config_path = config_root.join(SETTINGS_FILENAME);
         let config_str = serde_json::to_string_pretty(self)?;
-        let temp_path =
-            config_root.join(format!("{SETTINGS_FILENAME}.{}.tmp", std::process::id()));
+        let temp_path = config_root.join(format!("{SETTINGS_FILENAME}.{}.tmp", std::process::id()));
         let result = std::fs::File::create(&temp_path)
             .and_then(|mut file| {
                 file.write_all(config_str.as_bytes())?;
@@ -415,7 +481,9 @@ impl AppConfig {
         static CACHE: Mutex<Option<(Stamp, Arc<AppConfig>)>> = Mutex::new(None);
 
         let stamp = Self::file_stamp();
-        let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((cached_stamp, config)) = cache.as_ref() {
             if stamp.is_some() && *cached_stamp == stamp {
                 return config.clone();
@@ -512,7 +580,10 @@ pub fn parse_user_dictionary(
     extension: Option<&str>,
 ) -> Result<Vec<UserDictionaryEntry>, String> {
     let extension = extension.unwrap_or_default().to_ascii_lowercase();
-    if extension == "json" || source.trim_start().starts_with('{') || source.trim_start().starts_with('[') {
+    if extension == "json"
+        || source.trim_start().starts_with('{')
+        || source.trim_start().starts_with('[')
+    {
         let entries = if source.trim_start().starts_with('[') {
             serde_json::from_str::<Vec<UserDictionaryEntry>>(source)
                 .map_err(|error| format!("JSONの解析に失敗しました: {error}"))?
@@ -634,7 +705,10 @@ pub fn validate_tuner_directory(path: &Path) -> Result<(), String> {
         for suffix in TUNER_REQUIRED_SUFFIXES {
             let file = path.join(format!("{prefix}{suffix}"));
             if !file.is_file() {
-                return Err(format!("必要なモデルファイルがありません: {}", file.display()));
+                return Err(format!(
+                    "必要なモデルファイルがありません: {}",
+                    file.display()
+                ));
             }
         }
     }
@@ -658,7 +732,10 @@ pub fn validate_magic_endpoint_parts(scheme: &str, host: Option<&str>) -> Result
             {
                 Ok(())
             } else {
-                Err("HTTPはlocalhostのAPIにだけ使用できます。外部APIにはHTTPSを使用してください".to_string())
+                Err(
+                    "HTTPはlocalhostのAPIにだけ使用できます。外部APIにはHTTPSを使用してください"
+                        .to_string(),
+                )
             }
         }
         _ => Err("APIエンドポイントはHTTPまたはHTTPSで指定してください".to_string()),
@@ -682,7 +759,8 @@ pub fn parse_magic_candidates(value: &serde_json::Value) -> Result<Vec<String>, 
         };
 
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(content) {
-            if let Some(predictions) = parsed.get("predictions").and_then(|value| value.as_array()) {
+            if let Some(predictions) = parsed.get("predictions").and_then(|value| value.as_array())
+            {
                 for prediction in predictions {
                     if let Some(text) = prediction.as_str() {
                         let text = text.trim();
@@ -787,7 +865,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(config.zenzai.model, super::ZenzaiModel::V3Small);
+        assert_eq!(config.zenzai.model, super::ZenzaiModel::V35XSmall);
         assert_eq!(config.learning.mode, "inputAndOutput");
         assert!(config.shortcuts.ctrl_space_toggle);
         assert!(config.shortcuts.alt_backquote_toggle);
@@ -801,9 +879,57 @@ mod tests {
     }
 
     #[test]
+    fn automatic_backend_uses_only_faster_results_for_the_selected_model() {
+        for (gpu, expected) in [
+            ("900", "vulkan"),
+            ("1000", "cpu"),
+            ("1200", "cpu"),
+            ("null", "cpu"),
+        ] {
+            let mut config = parse_settings(&format!(
+                r#"{{"zenzai":{{"backend":"auto","measurement":{{"model":"zenz-v3.5-xsmall","cpu_us":1000,"vulkan_us":{gpu}}}}}}}"#
+            )).unwrap().zenzai;
+            assert_eq!(config.effective_backend(), expected);
+            config.model = super::ZenzaiModel::V32Small;
+            assert_eq!(config.effective_backend(), "cpu");
+            config.backend = "vulkan".into();
+            assert_eq!(config.effective_backend(), "vulkan");
+        }
+    }
+
+    #[test]
+    fn auto_reuses_only_matching_hardware_and_model() {
+        let mut z = parse_settings(r#"{"zenzai":{"backend":"auto","measurement":{"model":"zenz-v3.5-xsmall","cpu_us":1000,"vulkan_us":null}}}"#).unwrap().zenzai;
+        assert!(z.needs_measurement("cpu1"));
+        z.measurement.as_mut().unwrap().hardware = "cpu1".into();
+        assert!(!z.needs_measurement("cpu1"));
+        assert!(z.needs_measurement("cpu1+gpu"));
+        z.model = super::ZenzaiModel::V32Small;
+        assert!(z.needs_measurement("cpu1"));
+        z.measurement = None;
+        assert!(z.needs_measurement("cpu1"));
+        for backend in ["cpu", "vulkan"] {
+            z.backend = backend.into();
+            assert!(!z.needs_measurement("cpu2"));
+        }
+    }
+
+    #[test]
+    fn retired_model_migrates_without_changing_the_backend() {
+        let config =
+            parse_settings(r#"{"zenzai":{"enable":true,"model":"zenz-v3-small","backend":"cpu"}}"#)
+                .unwrap();
+        assert!(config.zenzai.enable);
+        assert_eq!(config.zenzai.backend, "cpu");
+        assert_eq!(
+            serde_json::to_value(config).unwrap()["zenzai"]["model"],
+            "zenz-v3.5-xsmall"
+        );
+    }
+
+    #[test]
     fn model_selection_round_trips_and_invalid_ids_preserve_other_settings() {
         for id in [
-            "zenz-v3-small",
             "zenz-v3.2-small",
             "zenz-v3.2-xsmall",
             "zenz-v3.5-xsmall",
@@ -820,7 +946,7 @@ mod tests {
             r#"{"zenzai":{"enable":true,"model":"../unknown.gguf","backend":"cpu"}}"#,
         )
         .unwrap();
-        assert_eq!(settings.zenzai.model, super::ZenzaiModel::V3Small);
+        assert_eq!(settings.zenzai.model, super::ZenzaiModel::V35XSmall);
         assert!(settings.zenzai.enable);
         assert_eq!(settings.zenzai.backend, "cpu");
     }
@@ -855,8 +981,14 @@ mod tests {
         assert_eq!(
             config.dictionary.entries,
             vec![
-                UserDictionaryEntry { reading: "あ".into(), word: "亜".into() },
-                UserDictionaryEntry { reading: "う".into(), word: "宇".into() },
+                UserDictionaryEntry {
+                    reading: "あ".into(),
+                    word: "亜".into()
+                },
+                UserDictionaryEntry {
+                    reading: "う".into(),
+                    word: "宇".into()
+                },
             ]
         );
         assert_eq!(config.theme.mode, "system");
@@ -907,8 +1039,14 @@ mod tests {
     #[test]
     fn dictionary_json_roundtrip_is_lossless_and_deduplicated() {
         let entries = vec![
-            UserDictionaryEntry { reading: " あずーきー ".into(), word: " azooKey ".into() },
-            UserDictionaryEntry { reading: "あずーきー".into(), word: "azooKey".into() },
+            UserDictionaryEntry {
+                reading: " あずーきー ".into(),
+                word: " azooKey ".into(),
+            },
+            UserDictionaryEntry {
+                reading: "あずーきー".into(),
+                word: "azooKey".into(),
+            },
         ];
         let json = export_user_dictionary_json(&entries).unwrap();
         let parsed = parse_user_dictionary(&json, Some("json")).unwrap();
@@ -993,10 +1131,22 @@ mod tests {
     #[test]
     fn every_accepted_entry_survives_a_text_export_round_trip() {
         let entries = vec![
-            UserDictionaryEntry { reading: "あずーきー".into(), word: "azooKey".into() },
-            UserDictionaryEntry { reading: "てすと".into(), word: "a\tb".into() },
-            UserDictionaryEntry { reading: "かいぎょう".into(), word: "a\r\nb".into() },
-            UserDictionaryEntry { reading: "えもじ".into(), word: "😀 と 空白".into() },
+            UserDictionaryEntry {
+                reading: "あずーきー".into(),
+                word: "azooKey".into(),
+            },
+            UserDictionaryEntry {
+                reading: "てすと".into(),
+                word: "a\tb".into(),
+            },
+            UserDictionaryEntry {
+                reading: "かいぎょう".into(),
+                word: "a\r\nb".into(),
+            },
+            UserDictionaryEntry {
+                reading: "えもじ".into(),
+                word: "😀 と 空白".into(),
+            },
         ];
         let accepted = normalize_dictionary_entries(entries);
         assert_eq!(accepted.len(), 2);

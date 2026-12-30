@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use shared::AppConfig;
+use shared::{avx2_available, benchmark, AppConfig, AVX2_DIR};
 use std::io::{BufRead, BufReader};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
@@ -19,29 +19,35 @@ use windows::Win32::{
 const STABLE_RUN: Duration = Duration::from_secs(60);
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(60);
 
-fn file_on_search_path(filename: &str) -> bool {
-    env::var("PATH")
-        .unwrap_or_default()
-        .split(';')
-        .filter(|entry| !entry.is_empty())
-        .map(std::path::PathBuf::from)
-        .any(|path| path.join(filename).is_file())
-}
-
-const AVX2_DIR: &str = r"llama_cpu\avx2";
-
-fn avx2_available(base: &Path) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-            && std::is_x86_feature_detected!("f16c")
-            && base.join(AVX2_DIR).join("ggml-cpu.dll").is_file()
+fn refresh_backend(config: &mut AppConfig, base: &Path, vulkan: bool) -> anyhow::Result<()> {
+    let z = &config.zenzai;
+    if z.backend != "auto" {
+        return Ok(());
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
+    let hardware = benchmark::hardware(base, vulkan);
+    if !z.needs_measurement(&hardware) {
+        return Ok(());
     }
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime
+        .block_on(benchmark::run(base, z.model, vulkan, hardware))
+        .map_err(anyhow::Error::msg)?;
+
+    // A settings window may have changed the selection during the benchmark.
+    let _lock = AppConfig::lock_settings()?;
+    let mut latest = AppConfig::load()?;
+    if latest.zenzai.backend == "auto"
+        && latest.zenzai.model == z.model
+        && latest.zenzai.measurement == z.measurement
+    {
+        latest.zenzai.measurement = Some(result);
+        latest.write()?;
+    }
+    *config = latest;
+    Ok(())
 }
 
 fn select_backend_dir(
@@ -71,12 +77,16 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let config = AppConfig::new();
+    let mut config = AppConfig::new();
 
     let exe_path = env::current_exe()?.parent().unwrap().to_path_buf();
-    let vulkan_available = file_on_search_path("vulkan-1.dll");
+    let vulkan_available = benchmark::vulkan_available();
+    if let Err(error) = refresh_backend(&mut config, &exe_path, vulkan_available) {
+        eprintln!("Cannot refresh backend measurement: {error}");
+        config.zenzai.measurement = None;
+    }
     let backend_dir = select_backend_dir(
-        &config.zenzai.backend,
+        config.zenzai.effective_backend(),
         vulkan_available,
         avx2_available(&exe_path),
     );

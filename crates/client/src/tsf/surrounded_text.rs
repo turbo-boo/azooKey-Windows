@@ -120,6 +120,14 @@ impl TextServiceFactory {
                 Rc::new({
                     // TSF positions count UTF-16 code units
                     let preview_count = shown.encode_utf16().count() as i32;
+                    let settings = shared::AppConfig::read_cached();
+                    let context_units = if settings.zenzai.enable
+                        && settings.zenzai.model == shared::ZenzaiModel::NagamochiV1Stage2
+                    {
+                        256
+                    } else {
+                        30
+                    };
 
                     move |cookie| {
                         // 2. Get the selection from the parent context.
@@ -154,7 +162,7 @@ impl TextServiceFactory {
                         preceding_range.Collapse(cookie, TF_ANCHOR_START)?;
                         preceding_range.ShiftStart(
                             cookie,
-                            -30,
+                            -preview_count.saturating_add(context_units),
                             &mut preceding_range_shifted,
                             &halt_cond,
                         )?;
@@ -166,7 +174,7 @@ impl TextServiceFactory {
                             &halt_cond,
                         )?;
 
-                        let mut pchtext = [0u16; 64];
+                        let mut pchtext = [0u16; 256];
                         let mut pcch = 0;
                         preceding_range.GetText(
                             cookie,

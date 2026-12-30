@@ -620,6 +620,7 @@ begin
   begin
     if LegacyDir <> '' then
       RemoveLegacyInstall(LegacyDir, LegacyUninstaller);
+    DeleteOrScheduleFile(ExpandConstant('{app}\zenz.gguf'));
     // Remove the legacy script before replacing the scheduled task.
     DeleteFile(ExpandConstant('{app}\launch.vbs'));
     RegisterStartupTask();

@@ -1,6 +1,5 @@
 $ErrorActionPreference = 'Stop'
 $models = @(
-    @{ Name = 'zenz-v3-small'; File = 'zenz.gguf'; SHA256 = '501f605d088f5b988791a00ae19ed46985ed7c48144f364b2f3f1f951c9b2083' },
     @{ Name = 'zenz-v3.2-small'; File = 'zenz-v3.2-small.gguf'; SHA256 = '29c223d4c23327b80fd13ebb5ab2555057a46317997d5da391584ffbef0db673' },
     @{ Name = 'zenz-v3.2-xsmall'; File = 'zenz-v3.2-xsmall.gguf'; SHA256 = '00c64b3d318045a708d0cad5434faccab10f5481a49e6362864551fd0995fa58' },
     @{ Name = 'zenz-v3.5-xsmall'; File = 'zenz-v3.5-xsmall.gguf'; Source = 'ggml-model-Q8_0.gguf'; SHA256 = '47267b1158ef284d6b1229afd96c66ac6e1c520c41f73219792c49c9381df64b' },

@@ -87,7 +87,8 @@ cp $env:APPDATA/../Local/Programs/Swift/Runtimes/*/usr/bin/* build
 cp -Recurse -Force server-swift/azooKey_emoji_dictionary_storage/EmojiDictionary build
 cp -Recurse -Force server-swift/azooKey_dictionary_storage/Dictionary build
 
-Copy-Item zenz.gguf,zenz-v3.2-small.gguf,zenz-v3.2-xsmall.gguf,zenz-v3.5-xsmall.gguf,nagamochi-v1-stage2.gguf,nagamochi-LICENSE.txt build -ErrorAction Stop
+if (Test-Path build/zenz.gguf) { Remove-Item build/zenz.gguf -ErrorAction Stop }
+Copy-Item zenz-v3.2-small.gguf,zenz-v3.2-xsmall.gguf,zenz-v3.5-xsmall.gguf,nagamochi-v1-stage2.gguf,nagamochi-LICENSE.txt build -ErrorAction Stop
 foreach ($name in 'azk_hc4','azk_rwkv') {
     Copy-Item "server-swift/$name.dll","server-swift/${name}_vulkan.dll","server-swift/$name-LICENSE.txt" build -ErrorAction Stop
 }

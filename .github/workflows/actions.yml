@@ -212,7 +212,8 @@ jobs:
         # the server.
         $tokenizer = "build/AzooKeyKanakanjiConverter_EfficientNGram.resources/tokenizer/tokenizer.json"
         if (-not (Test-Path $tokenizer)) { throw "$tokenizer is missing" }
-        foreach ($model in "zenz.gguf", "zenz-v3.2-small.gguf", "zenz-v3.2-xsmall.gguf", "zenz-v3.5-xsmall.gguf", "nagamochi-v1-stage2.gguf", "azk_hc4.dll", "azk_rwkv.dll", "azk_hc4_vulkan.dll", "azk_rwkv_vulkan.dll", "nagamochi-LICENSE.txt", "azk_hc4-LICENSE.txt", "azk_rwkv-LICENSE.txt") {
+        if (Test-Path "build/zenz.gguf") { throw "Retired model found in build" }
+        foreach ($model in "zenz-v3.2-small.gguf", "zenz-v3.2-xsmall.gguf", "zenz-v3.5-xsmall.gguf", "nagamochi-v1-stage2.gguf", "azk_hc4.dll", "azk_rwkv.dll", "azk_hc4_vulkan.dll", "azk_rwkv_vulkan.dll", "nagamochi-LICENSE.txt", "azk_hc4-LICENSE.txt", "azk_rwkv-LICENSE.txt") {
           if (-not (Test-Path "build/$model")) { throw "$model is missing" }
         }
 

@@ -114,23 +114,23 @@ Windowsの「設定」→「アプリ」から削除できます。設定・ユ�
 
 ### Zenzai
 
-ニューラルネットワークによるかな漢字変換です。設定アプリの「Zenzai」で有効にします（既定は無効）。「変換モデル」で次の5種類から選べます。変更は再起動せずに次の変換から反映されます。
+ニューラルネットワークによるかな漢字変換です。設定アプリの「Zenzai」で有効にします（既定は無効）。「変換モデル」で次の4種類から選べます。変更は再起動せずに次の変換から反映されます。旧モデルのzenz-v3-smallを選んでいた場合は、zenz-v3.5-xsmallに移行します。
 
-- [zenz-v3-small](https://huggingface.co/Miwa-Keita/zenz-v3-small-gguf)（既定）：従来のモデルです。
+- [zenz-v3.5-xsmall](https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf)（既定）：HC4方式の軽量モデルです。GPUを選んだ場合も、一部の演算にはCPUを使用します。
 - [zenz-v3.2-small](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf)：v3.2の標準サイズのモデルです。
 - [zenz-v3.2-xsmall](https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall-gguf)（軽量）：CPU負荷やメモリ使用量を抑えたい場合に適しています。
-- [zenz-v3.5-xsmall](https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf)：HC4方式の軽量モデルです。GPUを選んだ場合も、一部の演算にはCPUを使用します。
 - [Nagamochi v1 Stage 2](https://huggingface.co/Miwa-Keita/nagamochi-v1-stage2-gguf)：長い文脈と訂正履歴を利用するRWKV-7モデルです。
 
 Nagamochiは入力位置の直前から最大256 UTF-16コード単位を参照します。学習が有効な場合、第1候補以外を選んで確定した読みと表記を最大256件まで端末内に保存し、読みが一致する訂正を再利用します。読み取り専用の設定では保存済みの履歴だけを利用し、学習を無効にすると履歴を参照しません。学習データのリセットで訂正履歴も削除されます。
 
-5種類ともMiwa-Keitaが公開したGGUFを変更せずに同梱しています。zenz-v3.5-xsmallはQ8_0版、ほかはQ5_K_M版です。Zenz各モデルとNagamochiのトークナイザーは[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)、Nagamochiの重みは[Apache License 2.0](https://huggingface.co/Miwa-Keita/nagamochi-v1-stage2-gguf/blob/main/LICENSE)です。
+4種類ともMiwa-Keitaが公開したGGUFを変更せずに同梱しています。zenz-v3.5-xsmallはQ8_0版、ほかはQ5_K_M版です。Zenz各モデルとNagamochiのトークナイザーは[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)、Nagamochiの重みは[Apache License 2.0](https://huggingface.co/Miwa-Keita/nagamochi-v1-stage2-gguf/blob/main/LICENSE)です。
 
 - **変換プロファイル**：設定すると、プロファイルに合わせた候補を出します。
 - **個人最適化**：[Tuner](https://github.com/azooKey/Tuner)で作った`p13n_v1`ディレクトリを指定します。必要なファイル（`original_*.marisa`と`lm_*.marisa`）がそろっているかを確かめてから読み込みます。反映の強さは0〜1で設定でき、既定は0.5です。
-- **バックエンド**：全5モデルでVulkanとCPUを選べます。以前の設定でCUDAを選んでいた場合はVulkanに移行します。Vulkanが使えない場合はCPUで動きます。変更はPCの再起動後に反映されます。
+- **バックエンド**：全4モデルでVulkanとCPUを選べます。以前の設定でCUDAを選んでいた場合はVulkanに移行します。Vulkanが使えない場合はCPUで動きます。変更はPCの再起動後に反映されます。
+  - **自動**：「自動」を選ぶたびに、現在のモデルでCPUとVulkanの推論時間を計測し、速い方を使います。同じ速度の場合やVulkanを計測できない場合はCPUを使います。モデルを変更したときも計測します。起動時は、CPU・GPU・グラフィックスドライバー・Vulkanの利用可否に変更がある場合や、有効な計測結果がない場合に限り計測します。
   - **Vulkan**（既定）：GPUのドライバーに含まれているため、追加のインストールは不要です。
-  - **CPU**：zenz-v3-smallとzenz-v3.2の2モデルでは、AVX2・FMA・F16Cに対応するCPUでAVX2版を使います。それ以外はAVX版を使います。
+  - **CPU**：zenz-v3.2の2モデルでは、AVX2・FMA・F16Cに対応するCPUでAVX2版を使います。それ以外はAVX版を使います。
 
 ### いい感じ変換
 

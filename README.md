@@ -114,14 +114,23 @@ Windowsの「設定」→「アプリ」から削除できます。設定・ユ�
 
 ### Zenzai
 
-ニューラルネットワークによるかな漢字変換です。設定アプリの「Zenzai」で有効にします（既定は無効）。モデルにはzenz-v3-smallを同梱しています。
+ニューラルネットワークによるかな漢字変換です。設定アプリの「Zenzai」で有効にします（既定は無効）。「変換モデル」で次の5種類から選べます。変更は再起動せずに次の変換から反映されます。
+
+- [zenz-v3-small](https://huggingface.co/Miwa-Keita/zenz-v3-small-gguf)（既定）：従来のモデルです。
+- [zenz-v3.2-small](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf)：v3.2の標準サイズのモデルです。
+- [zenz-v3.2-xsmall](https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall-gguf)（軽量）：CPU負荷やメモリ使用量を抑えたい場合に適しています。
+- [zenz-v3.5-xsmall](https://huggingface.co/Miwa-Keita/zenz-v3.5-xsmall-gguf)：HC4方式の軽量モデルです。GPUを選んだ場合も、一部の演算にはCPUを使用します。
+- [Nagamochi v1 Stage 2](https://huggingface.co/Miwa-Keita/nagamochi-v1-stage2-gguf)：長い文脈と訂正履歴を利用するRWKV-7モデルです。
+
+Nagamochiは入力位置の直前から最大256 UTF-16コード単位を参照します。学習が有効な場合、第1候補以外を選んで確定した読みと表記を最大256件まで端末内に保存し、読みが一致する訂正を再利用します。読み取り専用の設定では保存済みの履歴だけを利用し、学習を無効にすると履歴を参照しません。学習データのリセットで訂正履歴も削除されます。
+
+5種類ともMiwa-Keitaが公開したGGUFを変更せずに同梱しています。zenz-v3.5-xsmallはQ8_0版、ほかはQ5_K_M版です。Zenz各モデルとNagamochiのトークナイザーは[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)、Nagamochiの重みは[Apache License 2.0](https://huggingface.co/Miwa-Keita/nagamochi-v1-stage2-gguf/blob/main/LICENSE)です。
 
 - **変換プロファイル**：設定すると、プロファイルに合わせた候補を出します。
 - **個人最適化**：[Tuner](https://github.com/azooKey/Tuner)で作った`p13n_v1`ディレクトリを指定します。必要なファイル（`original_*.marisa`と`lm_*.marisa`）がそろっているかを確かめてから読み込みます。反映の強さは0〜1で設定でき、既定は0.5です。
-- **バックエンド**：次の3つから選べます。選んだものが使えないときはCPUで動きます。変更はPCの再起動後に反映されます。
+- **バックエンド**：全5モデルでVulkanとCPUを選べます。以前の設定でCUDAを選んでいた場合はVulkanに移行します。Vulkanが使えない場合はCPUで動きます。変更はPCの再起動後に反映されます。
   - **Vulkan**（既定）：GPUのドライバーに含まれているため、追加のインストールは不要です。
-  - **CUDA**：NVIDIAのGPU専用です。[CUDA Toolkit 12系](https://developer.nvidia.com/cuda-downloads)が必要です。
-  - **CPU**：AVX2・FMA・F16Cに対応するCPUではAVX2版を、それ以外では従来のAVX版を使います。GPUが使えずCPUに切り替わる場合も同じです。
+  - **CPU**：zenz-v3-smallとzenz-v3.2の2モデルでは、AVX2・FMA・F16Cに対応するCPUでAVX2版を使います。それ以外はAVX版を使います。
 
 ### いい感じ変換
 
@@ -176,6 +185,8 @@ IMEは、変換エンジンや候補ウィンドウと、名前付きパイプ�
 - [Swift for Windows](https://www.swift.org/install/windows/) 6.3.3（CIと同じバージョンです）
   - Swift 6.0系では、C++相互運用を含むビルドが今のMSVCの標準ライブラリに対応していません。
   - Swift 6.3.3のClang 21は、Visual Studio 2026（MSVC 14.52）の標準ライブラリを使えません。Visual Studio 2022（MSVC 14.44）を使ってください。
+- [CMake](https://cmake.org/download/) 3.20以上とVisual Studio 2022の「C++によるデスクトップ開発」
+- [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) 1.4.328.1
 - [protoc](https://protobuf.dev/installation/)
 - [Node.js](https://nodejs.org/en/download/)
 - [Inno Setup](https://jrsoftware.org/isinfo.php)（6.4以上）
@@ -198,7 +209,6 @@ $base = "https://github.com/fkunn1326/llama.cpp/releases/download/b4846"
 $zips = @{
   "llama_cpu"      = "llama-b4846-bin-win-avx-x64.zip"
   "llama_cpu_avx2" = "llama-b4846-bin-win-avx2-x64.zip"
-  "llama_cuda"     = "llama-b4846-bin-win-cuda-cu12.4-x64.zip"
   "llama_vulkan"   = "llama-b4846-bin-win-vulkan-x64.zip"
 }
 foreach ($dir in $zips.Keys) {
@@ -207,10 +217,11 @@ foreach ($dir in $zips.Keys) {
 }
 Copy-Item llama_cpu\llama.lib server-swift\
 
-Invoke-WebRequest "https://huggingface.co/Miwa-Keita/zenz-v3-small-gguf/resolve/main/ggml-model-Q5_K_M.gguf" -OutFile zenz.gguf
+.\download-models.ps1
+.\server-swift\native\build.ps1
 ```
 
-Swiftのテストを動かすときは、`llama_cpu`をPATHに加えてください。
+`build.ps1`はzenz-v3.2、zenz-v3.5、RWKV-7用の推論ライブラリをビルドします。Swiftのテストを動かすときは、`llama_cpu`と`server-swift`をPATHに加えてください。
 
 ### ビルド
 

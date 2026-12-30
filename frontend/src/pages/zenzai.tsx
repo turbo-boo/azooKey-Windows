@@ -50,13 +50,26 @@ const ToolTipSelectItem = ({
     )
 }
 
+const defaultModel = "zenz-v3.5-xsmall";
+
+type Measurement = { model: string; cpu_us: number; vulkan_us: number | null };
+
+function measurementText(result: Measurement) {
+    const cpu = `CPU ${(result.cpu_us / 1000).toFixed(2)}ms`;
+    const gpu = result.vulkan_us;
+    if (!gpu) return `${cpu}。Vulkanを計測できなかったため、CPUを使用します。`;
+    return `${cpu} / Vulkan ${(gpu / 1000).toFixed(2)}ms。${gpu < result.cpu_us ? "Vulkan" : "CPU"}を使用します。`;
+}
+
 export const Zenzai = () => {
     const [value, setValue] = useState({
         enable: false,
         profile: "",
-        model: "zenz-v3-small",
+        model: defaultModel,
         backend: "",
+        measurement: null as Measurement | null,
     });
+    const [measuring, setMeasuring] = useState(false);
 
     const [capability, setCapability] = useState({
         cpu: true,
@@ -75,8 +88,9 @@ export const Zenzai = () => {
         setValue({
             enable: zenzai.enable,
             profile: zenzai.profile,
-            model: zenzai.model ?? "zenz-v3-small",
+            model: zenzai.model ?? defaultModel,
             backend: zenzai.backend,
+            measurement: zenzai.measurement ?? null,
         });
         setPersonalization({
             enabled: data.personalization?.enabled ?? false,
@@ -158,21 +172,34 @@ export const Zenzai = () => {
         await updateConfig({ personalization: { alpha: normalized } });
     };
 
-    const handleModelChange = async (model: string) => {
-        const saved = await updateConfig({ zenzai: { model } });
-        if (saved) setValue(prev => ({ ...prev, model: saved.zenzai.model }));
+    const selectBackend = async (backend: string, model = value.model) => {
+        if (measuring) return;
+        setMeasuring(backend === "auto");
+        try {
+            const measurement = backend === "auto"
+                ? await invoke<Measurement>("benchmark_backend", { model })
+                : null;
+            const saved = await updateConfig({ zenzai: {
+                backend, measurement, ...(model !== value.model && { model }),
+            } });
+            if (!saved) return;
+            setValue(prev => ({
+                ...prev,
+                model: saved.zenzai.model,
+                backend: saved.zenzai.backend,
+                measurement: saved.zenzai.measurement ?? null,
+            }));
+        } catch (error) {
+            toast("計測に失敗したため、設定を変更しませんでした", { description: String(error) });
+        } finally {
+            setMeasuring(false);
+        }
     };
 
-    const handleBackendChange = async (backend: string) => {
-        const data = await updateConfig({ zenzai: { backend } });
-
-        if (data) {
-            setValue((prev) => ({ ...prev, backend }));
-            toast("バックエンドが変更されました", {
-                description: "変更を適用するには、PCを再起動してください",
-                duration: 10000,
-            });
-        }
+    const handleModelChange = async (model: string) => {
+        if (value.backend === "auto") return selectBackend("auto", model);
+        const saved = await updateConfig({ zenzai: { model } });
+        if (saved) setValue(prev => ({ ...prev, model: saved.zenzai.model }));
     };
 
     return (
@@ -189,7 +216,7 @@ export const Zenzai = () => {
                             Zenzaiを有効にして、変換精度を向上させます
                         </p>
                     </div>
-                    <Switch checked={value.enable} onCheckedChange={handleZenzaiChange} />
+                    <Switch disabled={measuring} checked={value.enable} onCheckedChange={handleZenzaiChange} />
                 </div>
                 <div className="flex flex-wrap items-center gap-4 rounded-md border p-4">
                     <Boxes />
@@ -204,15 +231,14 @@ export const Zenzai = () => {
                             変更は次の変換から反映されます。
                         </p>
                     </div>
-                    <Select disabled={!value.enable} value={value.model} onValueChange={handleModelChange}>
+                    <Select disabled={!value.enable || measuring} value={value.model} onValueChange={handleModelChange}>
                         <SelectTrigger aria-labelledby="zenzai-model" className="w-56">
                             <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
-                            <SelectItem value="zenz-v3-small">zenz-v3-small（既定）</SelectItem>
+                            <SelectItem value={defaultModel}>zenz-v3.5-xsmall（既定）</SelectItem>
                             <SelectItem value="zenz-v3.2-small">zenz-v3.2-small</SelectItem>
                             <SelectItem value="zenz-v3.2-xsmall">zenz-v3.2-xsmall（軽量）</SelectItem>
-                            <SelectItem value="zenz-v3.5-xsmall">zenz-v3.5-xsmall</SelectItem>
                             <SelectItem value="nagamochi-v1-stage2">Nagamochi v1 Stage 2</SelectItem>
                         </SelectContent>
                     </Select>
@@ -277,18 +303,27 @@ export const Zenzai = () => {
                 <div className="flex items-center space-x-4 rounded-md border p-4">
                     <Cpu />
                     <div className="flex-1 space-y-1">
-                        <p className="text-sm font-medium leading-none">
+                        <p id="zenzai-backend" className="text-sm font-medium leading-none">
                             バックエンド
                         </p>
-                        <p className="text-xs text-muted-foreground">
-                            GPUを利用できない場合はCPUで変換します。
+                        <p role="status" className="text-xs text-muted-foreground">
+                            {measuring ? "CPUとVulkanの推論時間を計測しています…"
+                                : value.backend === "auto" && value.measurement?.model === value.model
+                                    ? measurementText(value.measurement)
+                                    : "「自動」を選ぶと、現在のモデルでCPUとVulkanを計測し、速い方を選びます。"}
                         </p>
+                        <p className="text-xs text-muted-foreground">バックエンドの変更はPCの再起動後に反映されます。</p>
                     </div>
-                    <Select disabled={!value.enable} value={value.backend} onValueChange={handleBackendChange}>
-                        <SelectTrigger className="w-48">
+                    <Select disabled={!value.enable || measuring} value={value.backend} onValueChange={selectBackend}>
+                        <SelectTrigger aria-labelledby="zenzai-backend" className="w-48">
                             <SelectValue placeholder="バックエンドを選択" />
                         </SelectTrigger>
                         <SelectContent className="flex flex-col">
+                            <SelectItem value="auto" {...(value.backend === "auto" && {
+                                onPointerUp: e => { if (e.pointerType === "mouse" && e.button === 0) void selectBackend("auto"); },
+                                onClick: () => void selectBackend("auto"),
+                                onKeyDown: e => { if (e.key === "Enter" || e.key === " ") void selectBackend("auto"); },
+                            })}>自動</SelectItem>
                             <ToolTipSelectItem name="CPU" value="cpu" disabled={!capability.cpu} tooltip="" />
                             <ToolTipSelectItem name="Vulkan" value="vulkan" disabled={!capability.vulkan} tooltip="お使いのPCはVulkanに対応していません" />
                         </SelectContent>

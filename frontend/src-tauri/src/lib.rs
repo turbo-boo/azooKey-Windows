@@ -9,11 +9,10 @@ use shared::{
 };
 use std::{
     collections::HashSet,
-    fs::File,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 #[tauri::command]
 fn greet(name: &str) -> String {
@@ -24,29 +23,6 @@ fn greet(name: &str) -> String {
 struct DictionaryChange {
     entries: Vec<UserDictionaryEntry>,
     added: usize,
-}
-
-/// Holds the settings file for one read-modify-write cycle. Several settings
-/// windows (separate processes) may run at once; each applies its change to
-/// the file as it is now instead of saving a copy loaded earlier, which would
-/// drop the changes the other windows made since.
-fn lock_settings(app: &AppHandle) -> Result<File, String> {
-    let lock_error =
-        |error: &dyn std::fmt::Display| format!("設定ファイルをロックできませんでした: {error}");
-    let dir = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|error| lock_error(&error))?;
-    std::fs::create_dir_all(&dir).map_err(|error| lock_error(&error))?;
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("settings.lock"))
-        .map_err(|error| lock_error(&error))?;
-    // Released when the file is closed.
-    file.lock().map_err(|error| lock_error(&error))?;
-    Ok(file)
 }
 
 fn load_settings() -> Result<AppConfig, String> {
@@ -63,9 +39,9 @@ async fn modify_settings<T: Send + 'static>(
     app: AppHandle,
     change: impl FnOnce(&mut AppConfig) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    let handle = app.clone();
     let value = tauri::async_runtime::spawn_blocking(move || {
-        let _lock = lock_settings(&app)?;
+        let _lock = AppConfig::lock_settings()
+            .map_err(|error| format!("設定ファイルをロックできませんでした: {error}"))?;
         let mut config = load_settings()?;
         let value = change(&mut config)?;
         config
@@ -76,7 +52,7 @@ async fn modify_settings<T: Send + 'static>(
     .await
     .map_err(|error| error.to_string())??;
 
-    notify_server_later(handle);
+    notify_server_later(app);
     Ok(value)
 }
 
@@ -95,8 +71,9 @@ fn notify_server_later(app: AppHandle) {
         loop {
             while PENDING.swap(false, Ordering::SeqCst) {
                 if let Err(error) = notify_server().await {
-                    let warning =
-                        format!("設定は保存しましたが、変換サーバーへ反映できませんでした: {error}");
+                    let warning = format!(
+                        "設定は保存しましたが、変換サーバーへ反映できませんでした: {error}"
+                    );
                     let _ = app.emit("settings-warning", warning);
                 }
             }
@@ -271,17 +248,26 @@ struct Capability {
 
 #[tauri::command]
 fn check_capability() -> Capability {
-    let vulkan_file = "vulkan-1.dll";
-    let vulkan_available = std::env::var("PATH")
-        .unwrap_or_default()
-        .split(';')
-        .map(PathBuf::from)
-        .chain(std::iter::once(std::env::current_dir().unwrap_or_default()))
-        .any(|path| path.join(vulkan_file).exists());
     Capability {
         cpu: true,
-        vulkan: vulkan_available,
+        vulkan: shared::benchmark::vulkan_available(),
     }
+}
+
+#[tauri::command]
+async fn benchmark_backend(
+    model: shared::ZenzaiModel,
+) -> Result<shared::BackendMeasurement, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let base = exe.parent().ok_or("インストール先が不明です")?;
+    let vulkan = shared::benchmark::vulkan_available();
+    shared::benchmark::run(
+        base,
+        model,
+        vulkan,
+        shared::benchmark::hardware(base, vulkan),
+    )
+    .await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -299,7 +285,8 @@ pub fn run() {
             import_dictionary_file,
             export_dictionary_file,
             validate_tuner_model,
-            check_capability
+            check_capability,
+            benchmark_backend
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

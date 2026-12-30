@@ -14,6 +14,36 @@ import ffi
 /// Parsing the emoji dictionary reads and splits the whole file, so it is
 /// done once in Initialize instead of for every conversion request.
 @MainActor var textReplacer: TextReplacer = .empty
+
+enum ZenzaiModel: String, CaseIterable {
+    case v3Small = "zenz-v3-small"
+    case v32Small = "zenz-v3.2-small"
+    case v32XSmall = "zenz-v3.2-xsmall"
+    case v35XSmall = "zenz-v3.5-xsmall"
+    case nagamochi = "nagamochi-v1-stage2"
+
+    var filename: String {
+        self == .v3Small ? "zenz.gguf" : rawValue + ".gguf"
+    }
+
+    static func selected(_ id: String?, in directory: URL) -> URL {
+        let model = id.flatMap(Self.init(rawValue:)) ?? .v3Small
+        let url = directory.appendingPathComponent(model.filename)
+        if model != .v3Small && !FileManager.default.isReadableFile(atPath: url.path) {
+            return directory.appendingPathComponent(Self.v3Small.filename)
+        }
+        return url
+    }
+}
+
+@MainActor var modelURL = URL(filePath: "zenz.gguf")
+@MainActor var corrections = NagamochiHistory()
+@MainActor private var lastUsedNagamochi = false
+
+@MainActor private var usesNagamochi: Bool {
+    config["enable"] as? Bool == true && modelURL.lastPathComponent == ZenzaiModel.nagamochi.filename
+}
+
 @MainActor var config: [String : Any] = [
     "enable": false,
     "profile": "",
@@ -80,6 +110,15 @@ import ffi
     shouldResetMemory: Bool = false,
     requestRichCandidates: Bool = false
 ) -> ConvertRequestOptions {
+    var mode = ConvertRequestOptions.ZenzaiV3DependentMode(
+        profile: config["profile"] as? String, leftSideContext: context
+    )
+    if usesNagamochi {
+        mode.correction = corrections.match(
+            normalizeDictionaryReading(composingText.convertTarget),
+            learning: getLearningType(), in: learningMemoryURL
+        )
+    }
     return ConvertRequestOptions(
         // As in azooKey-Desktop: prediction candidates mixed into the
         // conversion results would replace what was typed (と -> とか).
@@ -94,16 +133,11 @@ import ffi
         textReplacer: textReplacer,
         // zenzai
         zenzaiMode: config["enable"] as! Bool ? .on(
-            weight: execURL.appendingPathComponent("zenz.gguf"),
+            weight: modelURL,
             inferenceLimit: 1,
             requestRichCandidates: requestRichCandidates,
             personalizationMode: getPersonalizationMode(),
-            versionDependentMode: .v3(
-                .init(
-                    profile: config["profile"] as! String,
-                    leftSideContext: context
-                )
-            )
+            versionDependentMode: .v3(mode)
         ) : .off,
         preloadDictionary: true,
         metadata: .init(versionString: "Azookey for Windows")
@@ -176,7 +210,9 @@ func candidateDisplayText(_ candidate: Candidate) -> String {
         do {
             let data = try Data(contentsOf: settingsPath)
             if let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                if let zenzaiDict = json["zenzai"] as? [String: Any] {
+                let zenzai = json["zenzai"] as? [String: Any]
+                modelURL = ZenzaiModel.selected(zenzai?["model"] as? String, in: execURL)
+                if let zenzaiDict = zenzai {
                     if let enableValue = zenzaiDict["enable"] as? Bool {
                         config["enable"] = enableValue
                     }
@@ -228,6 +264,7 @@ func candidateDisplayText(_ candidate: Candidate) -> String {
 ) {
     let path = String(cString: path)
     execURL = URL(filePath: path)
+    modelURL = ZenzaiModel.selected(nil, in: execURL)
 
     if let appDataPath = ProcessInfo.processInfo.environment["APPDATA"] {
         appDataURL = URL(filePath: appDataPath).appendingPathComponent("Azookey", isDirectory: true)
@@ -339,6 +376,12 @@ func candidateDisplayText(_ candidate: Candidate) -> String {
     }
 
     let candidate = lastCandidates[index]
+    if lastUsedNagamochi, usesNagamochi, index != 0, candidate.text != lastCandidates[0].text {
+        let reading = candidate.data.map(\.ruby).joined()
+        corrections.record(
+            reading: normalizeDictionaryReading(reading), surface: candidate.text, learning: getLearningType()
+        )
+    }
     converter.updateLearningData(candidate)
 
     var remainingText = composingText
@@ -355,23 +398,34 @@ func candidateDisplayText(_ candidate: Candidate) -> String {
 @_silgen_name("FlushLearning")
 @MainActor public func flush_learning() {
     converter.sendToDicdataStore(.closeKeyboard)
+    do {
+        try corrections.flush(in: learningMemoryURL)
+    } catch {
+        print("Cannot save correction history: \(error)")
+    }
 }
 
 /// Whether FlushLearning has anything to save.
 @_silgen_name("HasUnsavedLearning")
 @MainActor public func has_unsaved_learning() -> Bool {
-    return converter.hasUnsavedLearning
+    return corrections.hasChanges || converter.hasUnsavedLearning
 }
 
 /// Drops the cached index of the saved learning data, which another
 /// session's server has replaced; it is read again on the next lookup.
 @_silgen_name("ReloadLearningMemory")
 @MainActor public func reload_learning_memory() {
+    corrections.reload()
     converter.sendToDicdataStore(.reloadMemory)
 }
 
 @_silgen_name("ResetLearning")
 @MainActor public func reset_learning() {
+    do {
+        try corrections.reset(in: learningMemoryURL)
+    } catch {
+        print("Cannot clear correction history: \(error)")
+    }
     converter.sendToDicdataStore(
         .setRequestOptions(getOptions(shouldResetMemory: true))
     )
@@ -482,6 +536,7 @@ struct CandidateSuffixes {
     let contextString = (config["context"] as? String) ?? ""
     let options = getOptions(context: contextString, requestRichCandidates: requestRichCandidates)
     lastCandidates = converter.requestCandidates(composingText, options: options).mainResults
+    lastUsedNagamochi = usesNagamochi
     var suffixes = CandidateSuffixes(composingText)
     lengthPtr.pointee = Int32(lastCandidates.count)
     return candidateList(count: lastCandidates.count) { i in

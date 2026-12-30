@@ -1,0 +1,50 @@
+#version 450
+
+layout(push_constant) uniform Params { uint width; } p;
+layout(std430, binding = 4) writeonly buffer Output { float result[]; };
+
+#ifdef GATHER
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer Table2 { uint t2[]; };
+layout(std430, binding = 1) readonly buffer Table3 { uint t3[]; };
+layout(std430, binding = 2) readonly buffer Table4 { uint t4[]; };
+layout(std430, binding = 3) readonly buffer Buckets { uint ids[]; };
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint i = gl_LocalInvocationIndex;
+    uint pair;
+    if (i < 16) pair = t2[16 * ids[3 * row] + i];
+    else if (i < 24) pair = t3[8 * ids[3 * row + 1] + i - 16];
+    else pair = t4[8 * ids[3 * row + 2] + i - 24];
+    vec2 value = unpackHalf2x16(pair);
+    result[64 * row + 2 * i] = value.x;
+    result[64 * row + 2 * i + 1] = value.y;
+}
+#else
+layout(local_size_x = 32) in;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Values { float v[]; };
+layout(std430, binding = 2) readonly buffer Queries { float q[]; };
+layout(std430, binding = 3) readonly buffer Keys { float k[]; };
+shared vec3 sums[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationIndex;
+    uint i = row * 32 + lane;
+    sums[lane] = vec3(q[i] * q[i], k[i] * k[i], q[i] * k[i]);
+    for (uint stepSize = 16; stepSize > 0; stepSize >>= 1) {
+        barrier();
+        if (lane < stepSize) sums[lane] += sums[lane + stepSize];
+    }
+    barrier();
+    vec2 scales = inversesqrt(sums[0].xy / 32.0 + 1e-6);
+    float score = sums[0].z * scales.x * scales.y * inversesqrt(32.0);
+    float gain = 2.0 / (1.0 + exp(-score));
+    for (uint col = lane; col < p.width; col += 32) {
+        uint j = row * p.width + col;
+        result[j] = x[j] + gain * v[j];
+    }
+}
+#endif

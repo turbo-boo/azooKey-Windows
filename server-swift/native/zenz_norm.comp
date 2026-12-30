@@ -1,0 +1,50 @@
+#version 450
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Params {
+    uint width;
+    uint rows;
+    float eps;
+    float unused;
+} p;
+layout(std430, binding = 0) readonly buffer Input { float x[]; };
+layout(std430, binding = 1) readonly buffer Scale { float weight[]; };
+#ifdef AFFINE
+layout(std430, binding = 2) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 3) writeonly buffer Output { float result[]; };
+#else
+layout(std430, binding = 2) writeonly buffer Output { float result[]; };
+#endif
+
+shared vec2 sums[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 512 + gl_WorkGroupID.z * 262144;
+    if (row >= p.rows) return;
+    uint lane = gl_LocalInvocationIndex;
+    uint base = row * p.width;
+    vec2 s = vec2(0);
+    for (uint col = lane; col < p.width; col += 256) {
+        float v = x[base + col];
+        s += vec2(v, v * v);
+    }
+    sums[lane] = s;
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        barrier();
+        if (lane < stride) sums[lane] += sums[lane + stride];
+    }
+    barrier();
+#ifdef AFFINE
+    float mean = sums[0].x / float(p.width);
+#else
+    float mean = 0;
+#endif
+    float scale = inversesqrt(sums[0].y / float(p.width) - mean * mean + p.eps);
+    for (uint col = lane; col < p.width; col += 256) {
+        float v = (x[base + col] - mean) * scale * weight[col];
+#ifdef AFFINE
+        v += bias[col];
+#endif
+        result[base + col] = v;
+    }
+}

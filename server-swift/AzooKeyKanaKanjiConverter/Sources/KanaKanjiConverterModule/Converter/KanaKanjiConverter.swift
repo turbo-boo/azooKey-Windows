@@ -67,6 +67,8 @@ import EfficientNGram
             return model
         } else {
             do {
+                self.zenzaiCache = nil
+                self.zenz = nil
                 self.zenz = try Zenz(resourceURL: modelURL)
                 self.zenzStatus = "load \(modelURL.absoluteString)"
                 return self.zenz

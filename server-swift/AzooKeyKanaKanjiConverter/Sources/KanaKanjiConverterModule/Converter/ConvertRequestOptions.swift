@@ -185,6 +185,18 @@ public struct ConvertRequestOptions: Sendable {
     }
 
     public struct ZenzaiV3DependentMode: Sendable, Equatable, Hashable {
+        public struct Correction: Codable, Sendable, Hashable {
+            public let reading: String
+            public let surface: String
+
+            public init(reading: String, surface: String) {
+                self.reading = reading
+                self.surface = surface
+            }
+        }
+
+        public var correction: Correction?
+
         public init(profile: String? = nil, topic: String? = nil, style: String? = nil, preference: String? = nil, leftSideContext: String? = nil) {
             self.profile = profile
             self.topic = topic

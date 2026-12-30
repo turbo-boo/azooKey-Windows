@@ -4,7 +4,10 @@ module llama [system] {
     header "ggml-alloc.h"
     header "ggml-backend.h"
 
+    header "azk-engine.h"
     link "llama"
+    link "azk_hc4"
+    link "azk_rwkv"
 
     export *
 }

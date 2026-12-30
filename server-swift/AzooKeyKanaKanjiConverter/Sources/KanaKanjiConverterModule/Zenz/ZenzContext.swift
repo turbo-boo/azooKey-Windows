@@ -70,7 +70,7 @@ enum ZenzError: LocalizedError {
     }
 }
 
-final class ZenzContext {
+private final class LegacyDecoder: ZenzDecoder {
     private var model: OpaquePointer
     private var context: OpaquePointer
     private var vocab: OpaquePointer
@@ -105,7 +105,7 @@ final class ZenzContext {
         return ctx_params
     }
 
-    static func createContext(path: String) throws -> ZenzContext {
+    static func createContext(path: String) throws -> LegacyDecoder {
         llama_backend_init()
         if ProcessInfo.processInfo.environment["AZOOKEY_ZENZAI_GPU"] == "1" {
             do {
@@ -122,7 +122,7 @@ final class ZenzContext {
         }
     }
 
-    private static func load(path: String, gpu: Bool) throws -> ZenzContext {
+    private static func load(path: String, gpu: Bool) throws -> LegacyDecoder {
         var params = llama_model_default_params()
         if gpu {
             // b4846 defaults to zero layers on Windows. Keep this small
@@ -141,7 +141,7 @@ final class ZenzContext {
             llama_model_free(model)
             throw ZenzError.couldNotLoadContext
         }
-        return ZenzContext(model: model, context: context, vocab: vocab, gpu: gpu)
+        return LegacyDecoder(model: model, context: context, vocab: vocab, gpu: gpu)
     }
 
     func reset_context() {
@@ -183,7 +183,19 @@ final class ZenzContext {
         }
     }
 
-    private func get_logits(tokens: [llama_token], logits_start_index: Int = 0) -> UnsafeMutablePointer<Float>? {
+    var vocabSize: Int32 { llama_vocab_n_tokens(vocab) }
+    var eos: Int32 { llama_vocab_eos(vocab) }
+    var bos: Int32 { llama_vocab_bos(vocab) }
+
+    func tokenize(_ text: String, _ bytes: Int32, _ tokens: UnsafeMutablePointer<Int32>, _ capacity: Int32, _ addBos: Bool) -> Int32 {
+        llama_tokenize(vocab, text, bytes, tokens, capacity, addBos, false)
+    }
+
+    func piece(_ token: Int32, _ result: UnsafeMutablePointer<CChar>, _ capacity: Int32) -> Int32 {
+        llama_token_to_piece(vocab, token, result, capacity, 0, false)
+    }
+
+    func logits(_ tokens: [Int32], _ logits_start_index: Int, stablePrefix: Int) -> UnsafeMutablePointer<Float>? {
         let n_ctx = Int(llama_n_ctx(context))
         guard tokens.indices.contains(logits_start_index), tokens.count <= n_ctx else {
             debug("error: \(tokens.count) tokens do not fit the context of \(n_ctx)")
@@ -219,6 +231,44 @@ final class ZenzContext {
         prevInput = tokens
         return llama_get_logits(context)
     }
+}
+
+final class ZenzContext {
+    private let decoder: any ZenzDecoder
+    private let recurrent: Bool
+    private var lastEvaluation: (tokens: [Int32], start: Int, logits: UnsafeMutablePointer<Float>)?
+
+    private init(decoder: any ZenzDecoder, recurrent: Bool = false) {
+        self.decoder = decoder
+        self.recurrent = recurrent
+    }
+
+    static func createContext(path: String) throws -> ZenzContext {
+        switch URL(fileURLWithPath: path).lastPathComponent {
+        case "zenz-v3.2-small.gguf", "zenz-v3.2-xsmall.gguf":
+            if let decoder = NativeDecoder.openVulkan(path: path) {
+                return ZenzContext(decoder: decoder)
+            }
+            return try ZenzContext(decoder: LegacyDecoder.createContext(path: path))
+        case "zenz-v3.5-xsmall.gguf":
+            return try ZenzContext(decoder: NativeDecoder(path: path, recurrent: false))
+        case "nagamochi-v1-stage2.gguf":
+            return try ZenzContext(decoder: NativeDecoder(path: path, recurrent: true), recurrent: true)
+        default:
+            return try ZenzContext(decoder: LegacyDecoder.createContext(path: path))
+        }
+    }
+
+    func reset_context() {
+        lastEvaluation = nil
+        decoder.reset_context()
+    }
+
+    private func get_logits(tokens: [Int32], logits_start_index: Int = 0, stablePrefix: Int = 0) -> UnsafeMutablePointer<Float>? {
+        // The decoder owns the rows until the next decode or reset.
+        lastEvaluation = nil
+        return decoder.logits(tokens, logits_start_index, stablePrefix: stablePrefix)
+    }
 
     func evaluate(text: String, ignorePrompt: String = "") -> Float {
         let tokens_list = self.tokenize(text: text, add_bos: true, add_eos: true)
@@ -227,7 +277,7 @@ final class ZenzContext {
             return .nan
         }
         let tokenizedPromptCount = ignorePrompt.isEmpty ? 1 : tokenize(text: ignorePrompt, add_bos: true, add_eos: false).count
-        let n_vocab = llama_vocab_n_tokens(vocab)
+        let n_vocab = decoder.vocabSize
 
         var sum: Float = 0
         // 最初のプロンプト部分は無視する
@@ -272,14 +322,14 @@ final class ZenzContext {
     func pure_greedy_decoding(leftSideContext: String, maxCount: Int = .max) -> String {
         var prompt_tokens = self.tokenize(text: leftSideContext, add_bos: false)
         let initial_count = prompt_tokens.count
-        let eos_token = llama_vocab_eos(vocab)
+        let eos_token = decoder.eos
         while prompt_tokens.count - initial_count < maxCount {
             let startOffset = prompt_tokens.count - 1
             guard let logits = self.get_logits(tokens: prompt_tokens, logits_start_index: startOffset) else {
                 debug("logits unavailable")
                 return ""
             }
-            let n_vocab = llama_vocab_n_tokens(vocab)
+            let n_vocab = decoder.vocabSize
             let startIndex = (prompt_tokens.count - 1 - startOffset) * Int(n_vocab)
             let endIndex = (prompt_tokens.count - startOffset) * Int(n_vocab)
             // Min-Heapを使用してn-bestを計算
@@ -323,7 +373,7 @@ final class ZenzContext {
             return []
         }
 
-        let n_vocab = llama_vocab_n_tokens(vocab)
+        let n_vocab = decoder.vocabSize
         var exp_sum: Float = 0
         let startIndex = (prompt_tokens.count - 1 - startOffset) * Int(n_vocab)
         let endIndex = (prompt_tokens.count - startOffset) * Int(n_vocab)
@@ -411,11 +461,7 @@ final class ZenzContext {
                 ""
             }
         case .v3(let mode):
-            if let leftSideContext = mode.leftSideContext {
-                String(leftSideContext.suffix(40))
-            } else {
-                ""
-            }
+            String((mode.leftSideContext ?? "").suffix(recurrent ? 256 : 40))
         }
         let inputTag = "\u{EE00}"
         let outputTag = "\u{EE01}"
@@ -448,15 +494,34 @@ final class ZenzContext {
         // プロンプトの前処理を適用
         prompt = self.preprocessText(text: prompt)
         // Therefore, tokens = prompt_tokens + candidate_tokens is an appropriate operation.
-        let prompt_tokens = self.tokenize(text: prompt, add_bos: true, add_eos: false)
-        let candidate_tokens = self.tokenize(text: self.preprocessText(text: candidate.text), add_bos: false, add_eos: false)
-        let tokens = prompt_tokens + candidate_tokens
-        let startOffset = prompt_tokens.count - 1
-        guard let logits = self.get_logits(tokens: tokens, logits_start_index: startOffset) else {
-            debug("logits unavailable")
-            return .error
+        let candidate_tokens = self.tokenize(text: self.preprocessText(text: candidate.text), add_bos: false)
+        var prompt_tokens = self.tokenize(text: prompt, add_bos: true)
+        var stablePrefix = 0
+        if recurrent, case .v3(let mode) = versionDependentConfig {
+            if let correction = mode.correction {
+                let record = inputTag + correction.reading + outputTag + correction.surface
+                let history = tokenize(text: preprocessText(text: record), add_bos: false, add_eos: true)
+                if history.count + prompt_tokens.count + candidate_tokens.count <= 512 {
+                    prompt_tokens.insert(contentsOf: history, at: 0)
+                }
+            }
+            let query = tokenize(text: preprocessText(text: inputTag + input + outputTag), add_bos: false)
+            if prompt_tokens.suffix(query.count).elementsEqual(query) {
+                stablePrefix = prompt_tokens.count - query.count
+            }
         }
-        let n_vocab = llama_vocab_n_tokens(vocab)
+        let startOffset = prompt_tokens.count - 1
+        // Row i predicts token i+1. A retry can reuse rows through the first changed token.
+        var reusable = 0
+        if let previous = lastEvaluation, previous.start == startOffset, previous.tokens.starts(with: prompt_tokens) {
+            reusable = 1
+            while reusable < candidate_tokens.count && startOffset + reusable < previous.tokens.count
+                && previous.tokens[startOffset + reusable] == candidate_tokens[reusable - 1] {
+                reusable += 1
+            }
+        }
+        var rows = lastEvaluation?.logits
+        let n_vocab = decoder.vocabSize
         let hasLearnedWords = candidate.data.contains { $0.metadata.contains(.isLearned) }
         let learnedTokens: [(isLearned: Bool, priority: Float)] = hasLearnedWords ? candidate.data.flatMap {
             Array(repeating: ($0.metadata.contains(.isLearned), logf(getLearningPriority(data: $0))), count: self.tokenize(text: $0.word, add_bos: false).count)
@@ -476,7 +541,15 @@ final class ZenzContext {
         }
 
         var altTokens = FixedSizeHeap<AlternativeHighProbToken>(size: requestRichCandidates ? 5 : 0)
-        for (i, token_id) in tokens.indexed().dropFirst(prompt_tokens.count) {
+        for (index, token_id) in candidate_tokens.enumerated() {
+            if index == reusable {
+                let tokens = prompt_tokens + candidate_tokens.dropLast(recurrent ? 0 : 1)
+                rows = get_logits(tokens: tokens, logits_start_index: startOffset + index, stablePrefix: stablePrefix)
+                if index == 0 && !recurrent, let rows {
+                    lastEvaluation = (tokens, startOffset, rows)
+                }
+            }
+            guard let logits = rows else { return .error }
             // それぞれのトークンが、一つ前の予測において最も確率の高いトークンであるかをチェックする
             // softmaxはmaxなので、単にlogitsの中で最も大きいものを選べば良い
             // 一方実用的にはlog_probも得ておきたい。このため、ここでは明示的にsoftmaxも計算している
@@ -488,16 +561,16 @@ final class ZenzContext {
                 var logprob: Float
             }
             var sumexp: Float = 0
-            let startIndex = (i - 1 - startOffset) * Int(n_vocab)
-            let endIndex = (i - startOffset) * Int(n_vocab)
+            let startIndex = (index < reusable ? index : index - reusable) * Int(n_vocab)
+            let endIndex = startIndex + Int(n_vocab)
             var tokenHeap = FixedSizeHeap<TokenAndLogprob>(size: requestRichCandidates ? 3 : 1)
             for index in startIndex ..< endIndex {
                 sumexp += expf(logits[index])
             }
             let logsumexp = logf(sumexp)
 
-            if let (mode, baseLM, personalLM) = personalizationMode, mode.alpha > 0, i > prompt_tokens.count {
-                let prefix = tokens[prompt_tokens.count..<i].map(Int.init)
+            if let (mode, baseLM, personalLM) = personalizationMode, mode.alpha > 0, index > 0 {
+                let prefix = candidate_tokens.prefix(index).map(Int.init)
                 let baseProb = baseLM.bulkPredict(prefix)
                 let personalProb = personalLM.bulkPredict(prefix)
                 // p = probabilityBuffer / exp_sum
@@ -530,41 +603,38 @@ final class ZenzContext {
             }
             // ここで最も良い候補であったかをチェックする
             if maxItem.token != token_id {
-                if maxItem.token == llama_vocab_eos(vocab) {
-                    var cchars = tokens[..<i].reduce(into: []) {
+                if maxItem.token == decoder.eos {
+                    var cchars = candidate_tokens.prefix(index).reduce(into: []) {
                         $0.append(contentsOf: token_to_piece(token: $1))
                     }
                     // adding "\0"
                     cchars.append(0)
                     let string = String(cString: cchars)
                     // 要求するべき制約を記述する
-                    let wholeResult = String(string.dropFirst(prompt.count))
-                    return .wholeResult(wholeResult)
+                    return .wholeResult(string)
                 } else {
                     let actual_logp: Float = logits[startIndex + Int(token_id)] - logsumexp
                     // 学習されたトークンであり、なおかつactual_expのある程度大きければ、学習されたトークンを優先する
-                    let index = i - prompt_tokens.count
                     let preferLearnedToken = learnedTokens.indices.contains(index) && learnedTokens[index].isLearned
                         && actual_logp + learnedTokens[index].priority > maxItem.logprob
                     if !preferLearnedToken {
-                        // adding "\0"
-                        let cchars = tokens[..<i].reduce(into: []) {
+                        let cchars = candidate_tokens.prefix(index).reduce(into: []) {
                             $0.append(contentsOf: token_to_piece(token: $1))
                         } + token_to_piece(token: maxItem.token)
-                        return .fixRequired(prefixConstraint: cchars.dropFirst(prompt.utf8.count).map(UInt8.init))
+                        return .fixRequired(prefixConstraint: cchars.map(UInt8.init(bitPattern:)))
                     }
                 }
             } else if requestRichCandidates {
                 tokenHeap.removeMax()
-                let prefix = tokens[..<i].reduce(into: []) {
+                let prefix = candidate_tokens.prefix(index).reduce(into: []) {
                     $0.append(contentsOf: token_to_piece(token: $1))
-                }.dropFirst(prompt.utf8.count)
+                }
 
                 for item in tokenHeap.unordered {
                     altTokens.insertIfPossible(
                         AlternativeHighProbToken(
                             token: item.token,
-                            constraint: prefix.map(UInt8.init) + token_to_piece(token: item.token).map(UInt8.init),
+                            constraint: prefix.map(UInt8.init(bitPattern:)) + token_to_piece(token: item.token).map(UInt8.init(bitPattern:)),
                             probabilityRatioToMaxProb: expf(item.logprob - maxItem.logprob)
                         )
                     )
@@ -584,15 +654,15 @@ final class ZenzContext {
         let utf8Count = text.utf8.count
         let n_tokens = utf8Count + (add_bos ? 1 : 0)
         let tokens = UnsafeMutablePointer<llama_token>.allocate(capacity: n_tokens)
-        let tokenCount = llama_tokenize(vocab, text, Int32(utf8Count), tokens, Int32(n_tokens), add_bos, false)
+        let tokenCount = decoder.tokenize(text, Int32(utf8Count), tokens, Int32(n_tokens), add_bos)
         var swiftTokens: [llama_token] = if tokenCount < 0 {
-            [llama_vocab_bos(vocab)]
+            [decoder.bos]
         } else {
             (0..<tokenCount).map {tokens[Int($0)]}
         }
         tokens.deallocate()
         if add_eos {
-            swiftTokens.append(llama_vocab_eos(vocab))
+            swiftTokens.append(decoder.eos)
         }
         return swiftTokens
     }
@@ -604,7 +674,7 @@ final class ZenzContext {
         defer {
             result.deallocate()
         }
-        let nTokens = llama_token_to_piece(vocab, token, result, 8, 0, false)
+        let nTokens = decoder.piece(token, result, 8)
 
         if nTokens < 0 {
             let newResult = UnsafeMutablePointer<Int8>.allocate(capacity: Int(-nTokens))
@@ -612,7 +682,7 @@ final class ZenzContext {
             defer {
                 newResult.deallocate()
             }
-            let nNewTokens = llama_token_to_piece(vocab, token, newResult, Int32(-nTokens), 0, false)
+            let nNewTokens = decoder.piece(token, newResult, Int32(-nTokens))
             let bufferPointer: UnsafeBufferPointer<Int8> = UnsafeBufferPointer(start: newResult, count: Int(nNewTokens))
             return Array(bufferPointer)
         } else {

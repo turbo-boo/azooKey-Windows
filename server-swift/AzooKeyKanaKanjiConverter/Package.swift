@@ -2,7 +2,8 @@
 // AzooKeyKanaKanjiConverter 7d5dd99fd7f4d1251ff94ae6c75642e4b36f327b, vendored.
 //
 // ZenzContext reuses the prompt prefix, limits CPU contention and offloads
-// to the GPU when the launcher selected an accelerated backend.
+// to the GPU when the launcher selected an accelerated backend. The v3.2
+// and HC4 Vulkan paths share a backend isolated from the RWKV-7 runtime.
 // Manifest changes from upstream:
 //
 // - EfficientNGram is built with SwiftyMarisa on Windows too. Upstream

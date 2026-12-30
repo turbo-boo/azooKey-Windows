@@ -3,7 +3,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Switch } from "@/components/ui/switch";
-import { Bot, User, Cpu, BrainCircuit, FolderOpen } from "lucide-react";
+import { Bot, User, Cpu, BrainCircuit, FolderOpen, Boxes } from "lucide-react";
 import {
     Select,
     SelectContent,
@@ -54,12 +54,12 @@ export const Zenzai = () => {
     const [value, setValue] = useState({
         enable: false,
         profile: "",
+        model: "zenz-v3-small",
         backend: "",
     });
 
     const [capability, setCapability] = useState({
         cpu: true,
-        cuda: false,
         vulkan: false,
     });
 
@@ -75,6 +75,7 @@ export const Zenzai = () => {
         setValue({
             enable: zenzai.enable,
             profile: zenzai.profile,
+            model: zenzai.model ?? "zenz-v3-small",
             backend: zenzai.backend,
         });
         setPersonalization({
@@ -88,7 +89,6 @@ export const Zenzai = () => {
         invoke("check_capability").then((capability: any) => {
             setCapability({
                 cpu: capability["cpu"],
-                cuda: capability["cuda"],
                 vulkan: capability["vulkan"],
             });
         })
@@ -158,6 +158,11 @@ export const Zenzai = () => {
         await updateConfig({ personalization: { alpha: normalized } });
     };
 
+    const handleModelChange = async (model: string) => {
+        const saved = await updateConfig({ zenzai: { model } });
+        if (saved) setValue(prev => ({ ...prev, model: saved.zenzai.model }));
+    };
+
     const handleBackendChange = async (backend: string) => {
         const data = await updateConfig({ zenzai: { backend } });
 
@@ -185,6 +190,32 @@ export const Zenzai = () => {
                         </p>
                     </div>
                     <Switch checked={value.enable} onCheckedChange={handleZenzaiChange} />
+                </div>
+                <div className="flex flex-wrap items-center gap-4 rounded-md border p-4">
+                    <Boxes />
+                    <div className="min-w-40 flex-1 space-y-1">
+                        <p id="zenzai-model" className="text-sm font-medium">変換モデル</p>
+                        <p className="text-xs text-muted-foreground">
+                            {value.model === "nagamochi-v1-stage2"
+                                ? "長い文脈を利用します。学習設定に応じて、候補の訂正履歴も利用します。"
+                                : value.model === "zenz-v3.5-xsmall"
+                                    ? "HC4方式の軽量モデルです。"
+                                    : "CPU負荷を抑えるにはzenz-v3.2-xsmallをお試しください。"}
+                            変更は次の変換から反映されます。
+                        </p>
+                    </div>
+                    <Select disabled={!value.enable} value={value.model} onValueChange={handleModelChange}>
+                        <SelectTrigger aria-labelledby="zenzai-model" className="w-56">
+                            <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                            <SelectItem value="zenz-v3-small">zenz-v3-small（既定）</SelectItem>
+                            <SelectItem value="zenz-v3.2-small">zenz-v3.2-small</SelectItem>
+                            <SelectItem value="zenz-v3.2-xsmall">zenz-v3.2-xsmall（軽量）</SelectItem>
+                            <SelectItem value="zenz-v3.5-xsmall">zenz-v3.5-xsmall</SelectItem>
+                            <SelectItem value="nagamochi-v1-stage2">Nagamochi v1 Stage 2</SelectItem>
+                        </SelectContent>
+                    </Select>
                 </div>
                 <div className="space-y-4 rounded-md border p-4">
                     <div className="flex items-center space-x-4 ">
@@ -250,7 +281,7 @@ export const Zenzai = () => {
                             バックエンド
                         </p>
                         <p className="text-xs text-muted-foreground">
-                            Zenzaiを利用するバックエンドを選択します
+                            GPUを利用できない場合はCPUで変換します。
                         </p>
                     </div>
                     <Select disabled={!value.enable} value={value.backend} onValueChange={handleBackendChange}>
@@ -258,8 +289,7 @@ export const Zenzai = () => {
                             <SelectValue placeholder="バックエンドを選択" />
                         </SelectTrigger>
                         <SelectContent className="flex flex-col">
-                            <ToolTipSelectItem name="CPU (非推奨)" value="cpu" disabled={!capability.cpu} tooltip="" />
-                            <ToolTipSelectItem name="CUDA (NVIDIA GPU)" value="cuda" disabled={!capability.cuda} tooltip="CUDA Toolkit 12をインストールする必要があります" />
+                            <ToolTipSelectItem name="CPU" value="cpu" disabled={!capability.cpu} tooltip="" />
                             <ToolTipSelectItem name="Vulkan" value="vulkan" disabled={!capability.vulkan} tooltip="お使いのPCはVulkanに対応していません" />
                         </SelectContent>
                     </Select>

@@ -266,39 +266,11 @@ fn validate_tuner_model(path: String) -> Result<(), String> {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct Capability {
     cpu: bool,
-    cuda: bool,
     vulkan: bool,
 }
 
 #[tauri::command]
 fn check_capability() -> Capability {
-    // cuda:
-    // cudart64_12.dll
-    // cublas64_12.dll
-
-    // vulkan:
-    // vulkan-1.dllの存在確認
-
-    let mut capability = Capability {
-        cpu: true,
-        cuda: false,
-        vulkan: false,
-    };
-
-    // Check for CUDA availability
-    let cuda_files = ["cudart64_12.dll", "cublas64_12.dll"];
-    let cuda_available = cuda_files.iter().all(|file| {
-        // Check if the file exists in system path or in the current directory
-        std::env::var("PATH")
-            .unwrap_or_default()
-            .split(';')
-            .map(PathBuf::from)
-            .chain(std::iter::once(std::env::current_dir().unwrap_or_default()))
-            .any(|path| path.join(file).exists())
-    });
-    capability.cuda = cuda_available;
-
-    // Check for Vulkan availability
     let vulkan_file = "vulkan-1.dll";
     let vulkan_available = std::env::var("PATH")
         .unwrap_or_default()
@@ -306,9 +278,10 @@ fn check_capability() -> Capability {
         .map(PathBuf::from)
         .chain(std::iter::once(std::env::current_dir().unwrap_or_default()))
         .any(|path| path.join(vulkan_file).exists());
-    capability.vulkan = vulkan_available;
-
-    capability
+    Capability {
+        cpu: true,
+        vulkan: vulkan_available,
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
